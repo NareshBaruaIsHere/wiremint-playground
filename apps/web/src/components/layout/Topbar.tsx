@@ -95,7 +95,7 @@ export const Topbar: React.FC<TopbarProps> = ({
               width: 220,
               outline: "none",
             }}
-            placeholder={API_BASE_URL}
+            placeholder={API_BASE_URL || "(same-origin)"}
             title="Backend Base Target URL"
           />
         </div>

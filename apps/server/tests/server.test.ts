@@ -15,6 +15,8 @@ import {
   MissingEncryptionKeyError,
   RateLimiter,
   DEFAULT_MAX_SESSIONS,
+  isBackendRoute,
+  STATIC_MIME_TYPES,
   type ServerApp,
 } from "../src/server.js";
 import { EnvironmentRegistry } from "../src/environments.js";
@@ -2625,6 +2627,332 @@ describe("Wiremint Playground Backend Server (HTTP integration)", () => {
         await badCookieApp.stop();
         fs.rmSync(badCookieTmp, { recursive: true, force: true });
       }
+    });
+  });
+
+  describe("Single-Origin Deployment & Frontend Static Serving", () => {
+    let staticTmp: string;
+    let webDistTmp: string;
+    let staticApp: ServerApp;
+    let staticBaseUrl: string;
+
+    beforeAll(async () => {
+      staticTmp = fs.mkdtempSync(path.join(os.tmpdir(), "wiremint-static-test-"));
+      webDistTmp = path.join(staticTmp, "dist");
+      fs.mkdirSync(webDistTmp, { recursive: true });
+      fs.mkdirSync(path.join(webDistTmp, "assets"), { recursive: true });
+
+      // Create test assets
+      fs.writeFileSync(path.join(webDistTmp, "index.html"), "<!DOCTYPE html><html><body>Wiremint SPA Root</body></html>", "utf8");
+      fs.writeFileSync(path.join(webDistTmp, "assets", "app.js"), "console.log('wiremint bundle');", "utf8");
+      fs.writeFileSync(path.join(webDistTmp, "assets", "style.css"), "body { margin: 0; }", "utf8");
+      fs.writeFileSync(path.join(webDistTmp, "logo.svg"), "<svg></svg>", "utf8");
+      fs.writeFileSync(path.join(webDistTmp, "favicon.ico"), "ICO_DATA", "utf8");
+      fs.writeFileSync(path.join(webDistTmp, "data.json"), '{"hello":"world"}', "utf8");
+
+      staticApp = createPlaygroundServer({
+        customRoutesStoragePath: path.join(staticTmp, "cr.json"),
+        collectionsStoragePath: path.join(staticTmp, "c.json"),
+        environmentsStoragePath: path.join(staticTmp, "e.json"),
+        sessionsStorageDir: path.join(staticTmp, "sessions"),
+        webDistDir: webDistTmp,
+      });
+
+      const info = await staticApp.start(0, "127.0.0.1");
+      staticBaseUrl = `http://${info.host}:${info.port}`;
+    });
+
+    afterAll(async () => {
+      await staticApp.stop();
+      fs.rmSync(staticTmp, { recursive: true, force: true });
+    });
+
+    it("serves built frontend static assets with correct MIME types and security headers", async () => {
+      // index.html at root
+      const rootRes = await fetch(`${staticBaseUrl}/`);
+      expect(rootRes.status).toBe(200);
+      expect(rootRes.headers.get("content-type")).toContain("text/html");
+      expect(rootRes.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(rootRes.headers.get("cache-control")).toBe("no-cache");
+      expect(await rootRes.text()).toContain("Wiremint SPA Root");
+
+      // explicit /index.html
+      const indexRes = await fetch(`${staticBaseUrl}/index.html`);
+      expect(indexRes.status).toBe(200);
+      expect(indexRes.headers.get("content-type")).toContain("text/html");
+
+      // JavaScript asset with immutable cache
+      const jsRes = await fetch(`${staticBaseUrl}/assets/app.js`);
+      expect(jsRes.status).toBe(200);
+      expect(jsRes.headers.get("content-type")).toContain("application/javascript");
+      expect(jsRes.headers.get("cache-control")).toContain("immutable");
+      expect(await jsRes.text()).toContain("console.log('wiremint bundle');");
+
+      // CSS asset
+      const cssRes = await fetch(`${staticBaseUrl}/assets/style.css`);
+      expect(cssRes.status).toBe(200);
+      expect(cssRes.headers.get("content-type")).toContain("text/css");
+
+      // SVG image
+      const svgRes = await fetch(`${staticBaseUrl}/logo.svg`);
+      expect(svgRes.status).toBe(200);
+      expect(svgRes.headers.get("content-type")).toContain("image/svg+xml");
+
+      // Favicon
+      const icoRes = await fetch(`${staticBaseUrl}/favicon.ico`);
+      expect(icoRes.status).toBe(200);
+      expect(icoRes.headers.get("content-type")).toContain("image/x-icon");
+
+      // JSON file
+      const jsonRes = await fetch(`${staticBaseUrl}/data.json`);
+      expect(jsonRes.status).toBe(200);
+      expect(jsonRes.headers.get("content-type")).toContain("application/json");
+      expect(await jsonRes.json()).toEqual({ hello: "world" });
+    });
+
+    it("supports HEAD requests on static assets without transmitting body", async () => {
+      const headRes = await fetch(`${staticBaseUrl}/assets/app.js`, { method: "HEAD" });
+      expect(headRes.status).toBe(200);
+      expect(headRes.headers.get("content-type")).toContain("application/javascript");
+      expect(Number(headRes.headers.get("content-length"))).toBeGreaterThan(0);
+      expect(await headRes.text()).toBe("");
+    });
+
+    it("supports SPA route fallback to index.html for frontend browser navigations", async () => {
+      // Browser navigation with Accept: text/html
+      const navRes = await fetch(`${staticBaseUrl}/collections`, {
+        headers: { accept: "text/html,application/xhtml+xml" },
+      });
+      expect(navRes.status).toBe(200);
+      expect(navRes.headers.get("content-type")).toContain("text/html");
+      expect(await navRes.text()).toContain("Wiremint SPA Root");
+
+      // Browser navigation with sec-fetch-dest: document
+      const docRes = await fetch(`${staticBaseUrl}/routes/custom_123`, {
+        headers: { "sec-fetch-dest": "document" },
+      });
+      expect(docRes.status).toBe(200);
+      expect(docRes.headers.get("content-type")).toContain("text/html");
+      expect(await docRes.text()).toContain("Wiremint SPA Root");
+    });
+
+    it("never lets SPA fallback intercept backend API, control-plane, or health routes", async () => {
+      // Unmatched API endpoint returns 404 JSON, NOT index.html
+      const apiRes = await fetch(`${staticBaseUrl}/api/nonexistent`, {
+        headers: { accept: "text/html" },
+      });
+      expect(apiRes.status).toBe(404);
+      expect(apiRes.headers.get("content-type")).toContain("application/json");
+      const apiData = await apiRes.json();
+      expect(apiData.error?.toLowerCase()).toBe("not found");
+
+      // Unmatched control plane endpoint returns 404 JSON, NOT index.html
+      const serverRes = await fetch(`${staticBaseUrl}/_server/nonexistent`, {
+        headers: { accept: "text/html" },
+      });
+      expect(serverRes.status).toBe(404);
+      expect(serverRes.headers.get("content-type")).toContain("application/json");
+
+      // Backend health endpoint returns health status JSON
+      const healthRes = await fetch(`${staticBaseUrl}/health`, {
+        headers: { accept: "text/html" },
+      });
+      expect(healthRes.status).toBe(200);
+      expect(healthRes.headers.get("content-type")).toContain("application/json");
+      expect((await healthRes.json()).status).toBe("healthy");
+
+      // Wiremint mock health endpoint returns mock health JSON
+      const mockHealthRes = await fetch(`${staticBaseUrl}/api/health`, {
+        headers: { accept: "text/html" },
+      });
+      expect(mockHealthRes.status).toBe(200);
+      expect(mockHealthRes.headers.get("content-type")).toContain("application/json");
+      expect((await mockHealthRes.json()).endpoint).toBe("/api/health");
+    });
+
+    it("returns 404 for missing static files with extensions and non-HTML unknown paths", async () => {
+      // Missing static asset with extension
+      const missingJs = await fetch(`${staticBaseUrl}/assets/missing.js`);
+      expect(missingJs.status).toBe(404);
+      expect(missingJs.headers.get("content-type")).toContain("application/json");
+      expect((await missingJs.json()).error).toBe("NotFound");
+
+      const missingPng = await fetch(`${staticBaseUrl}/images/nonexistent.png`);
+      expect(missingPng.status).toBe(404);
+
+      // Non-HTML request for unknown path returns 404 JSON
+      const unknownApi = await fetch(`${staticBaseUrl}/unknown-client-path`, {
+        headers: { accept: "application/json" },
+      });
+      expect(unknownApi.status).toBe(404);
+      expect((await unknownApi.json()).error).toBe("Not Found");
+    });
+
+    it("safely handles missing frontend build directory with HTTP 503", async () => {
+      const missingDirTmp = fs.mkdtempSync(path.join(os.tmpdir(), "wiremint-missingdir-"));
+      const missingDirApp = createPlaygroundServer({
+        customRoutesStoragePath: path.join(missingDirTmp, "cr.json"),
+        collectionsStoragePath: path.join(missingDirTmp, "c.json"),
+        environmentsStoragePath: path.join(missingDirTmp, "e.json"),
+        sessionsStorageDir: path.join(missingDirTmp, "s"),
+        webDistDir: path.join(missingDirTmp, "nonexistent-dist"),
+      });
+      const info = await missingDirApp.start(0, "127.0.0.1");
+      const missingUrl = `http://${info.host}:${info.port}`;
+
+      try {
+        const res = await fetch(`${missingUrl}/`);
+        expect(res.status).toBe(503);
+        const data = await res.json();
+        expect(data.error).toBe("FrontendBuildNotFound");
+        expect(data.message).toContain("Frontend build directory not found");
+      } finally {
+        await missingDirApp.stop();
+        fs.rmSync(missingDirTmp, { recursive: true, force: true });
+      }
+    });
+
+    it("prevents path traversal attempts and rejects unsafe paths", async () => {
+      // Direct / encoded traversal attempts
+      const trav1 = await fetch(`${staticBaseUrl}/%2e%2e/%2e%2e/package.json`);
+      expect([400, 403, 404]).toContain(trav1.status);
+
+      // Traversal using query / segment
+      const trav2 = await fetch(`${staticBaseUrl}/assets/..%2f..%2fpackage.json`);
+      expect([400, 403, 404]).toContain(trav2.status);
+
+      // Null byte path
+      const nullByte = await fetch(`${staticBaseUrl}/assets/test%00.js`);
+      expect(nullByte.status).toBe(400);
+      expect((await nullByte.json()).error).toBe("BadRequest");
+    });
+
+    it("rejects symlink traversal outside the frontend dist directory with HTTP 403", async () => {
+      const symlinkTestTmp = fs.mkdtempSync(path.join(os.tmpdir(), "wiremint-symlink-"));
+      const outsideDir = path.join(symlinkTestTmp, "outside");
+      const distDir = path.join(symlinkTestTmp, "dist");
+      fs.mkdirSync(outsideDir, { recursive: true });
+      fs.mkdirSync(distDir, { recursive: true });
+
+      const secretFile = path.join(outsideDir, "secret.txt");
+      fs.writeFileSync(secretFile, "SUPER_SECRET_EXTERNAL_CONTENT", "utf8");
+      fs.writeFileSync(path.join(distDir, "index.html"), "<html>Home</html>", "utf8");
+
+      const symlinkFile = path.join(distDir, "symlink-secret.txt");
+      let symlinkCreated = false;
+      try {
+        fs.symlinkSync(secretFile, symlinkFile, "file");
+        symlinkCreated = true;
+      } catch (err: any) {
+        if (err.code === "EPERM") {
+          // If Windows policy restricts file symlinks without admin/dev mode, test via directory junction
+          const symlinkDir = path.join(distDir, "outside-dir");
+          try {
+            fs.symlinkSync(outsideDir, symlinkDir, "junction");
+            symlinkCreated = true;
+          } catch {}
+        }
+      }
+
+      const symlinkApp = createPlaygroundServer({
+        customRoutesStoragePath: path.join(symlinkTestTmp, "cr.json"),
+        collectionsStoragePath: path.join(symlinkTestTmp, "c.json"),
+        environmentsStoragePath: path.join(symlinkTestTmp, "e.json"),
+        sessionsStorageDir: path.join(symlinkTestTmp, "s"),
+        webDistDir: distDir,
+      });
+
+      const info = await symlinkApp.start(0, "127.0.0.1");
+      const symlinkUrl = `http://${info.host}:${info.port}`;
+
+      try {
+        if (symlinkCreated) {
+          const testPath = fs.existsSync(symlinkFile)
+            ? `${symlinkUrl}/symlink-secret.txt`
+            : `${symlinkUrl}/outside-dir/secret.txt`;
+          const res = await fetch(testPath);
+          expect(res.status).toBe(403);
+          const data = await res.json();
+          expect(data.error).toBe("Forbidden");
+          expect(data.message).toContain("Symlink traversal rejected");
+        }
+      } finally {
+        await symlinkApp.stop();
+        fs.rmSync(symlinkTestTmp, { recursive: true, force: true });
+      }
+    });
+
+    it("rejects non-GET/HEAD methods on static assets with HTTP 405 MethodNotAllowed", async () => {
+      const postRes = await fetch(`${staticBaseUrl}/`, { method: "POST" });
+      expect(postRes.status).toBe(405);
+      const data = await postRes.json();
+      expect(data.error).toBe("MethodNotAllowed");
+
+      const delRes = await fetch(`${staticBaseUrl}/assets/app.js`, { method: "DELETE" });
+      expect(delRes.status).toBe(405);
+    });
+
+    it("serves static assets to unauthenticated visitors even when REQUIRE_SESSION=true", async () => {
+      const strictTmp = fs.mkdtempSync(path.join(os.tmpdir(), "wiremint-strict-static-"));
+      const strictDist = path.join(strictTmp, "dist");
+      fs.mkdirSync(strictDist, { recursive: true });
+      fs.writeFileSync(path.join(strictDist, "index.html"), "<html>Strict SPA</html>", "utf8");
+
+      const strictApp = createPlaygroundServer({
+        customRoutesStoragePath: path.join(strictTmp, "cr.json"),
+        collectionsStoragePath: path.join(strictTmp, "c.json"),
+        environmentsStoragePath: path.join(strictTmp, "e.json"),
+        sessionsStorageDir: path.join(strictTmp, "s"),
+        requireSession: true,
+        webDistDir: strictDist,
+      });
+
+      const info = await strictApp.start(0, "127.0.0.1");
+      const strictUrl = `http://${info.host}:${info.port}`;
+
+      try {
+        // Static frontend loads without session cookie
+        const htmlRes = await fetch(`${strictUrl}/`);
+        expect(htmlRes.status).toBe(200);
+        expect(await htmlRes.text()).toContain("Strict SPA");
+
+        // Control plane remains protected (401) without session cookie
+        const apiRes = await fetch(`${strictUrl}/_server/collections`);
+        expect(apiRes.status).toBe(401);
+        expect((await apiRes.json()).error).toBe("SessionRequired");
+      } finally {
+        await strictApp.stop();
+        fs.rmSync(strictTmp, { recursive: true, force: true });
+      }
+    });
+
+    it("accurately classifies paths using isBackendRoute helper", () => {
+      expect(isBackendRoute("/health")).toBe(true);
+      expect(isBackendRoute("/health/sub")).toBe(true);
+      expect(isBackendRoute("/_server/sessions")).toBe(true);
+      expect(isBackendRoute("/_server/collections")).toBe(true);
+      expect(isBackendRoute("/server/routes")).toBe(true);
+      expect(isBackendRoute("/api")).toBe(true);
+      expect(isBackendRoute("/api/health")).toBe(true);
+      expect(isBackendRoute("/api/users")).toBe(true);
+
+      expect(isBackendRoute("/")).toBe(false);
+      expect(isBackendRoute("/index.html")).toBe(false);
+      expect(isBackendRoute("/assets/app.js")).toBe(false);
+      expect(isBackendRoute("/collections")).toBe(false);
+      expect(isBackendRoute("/routes")).toBe(false);
+      expect(isBackendRoute("/unknown")).toBe(false);
+    });
+
+    it("defines standard MIME types for common web assets in STATIC_MIME_TYPES", () => {
+      expect(STATIC_MIME_TYPES[".html"]).toContain("text/html");
+      expect(STATIC_MIME_TYPES[".js"]).toContain("application/javascript");
+      expect(STATIC_MIME_TYPES[".css"]).toContain("text/css");
+      expect(STATIC_MIME_TYPES[".svg"]).toBe("image/svg+xml");
+      expect(STATIC_MIME_TYPES[".png"]).toBe("image/png");
+      expect(STATIC_MIME_TYPES[".ico"]).toBe("image/x-icon");
+      expect(STATIC_MIME_TYPES[".json"]).toContain("application/json");
+      expect(STATIC_MIME_TYPES[".woff2"]).toBe("font/woff2");
     });
   });
 });

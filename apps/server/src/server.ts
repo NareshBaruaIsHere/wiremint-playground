@@ -82,6 +82,7 @@ export interface ServerAppOptions {
   requestTimeoutMs?: number;
   headersTimeoutMs?: number;
   keepAliveTimeoutMs?: number;
+  webDistDir?: string | null;
 }
 
 function extractCookieValue(cookieHeader: string | undefined, name: string): string | undefined {
@@ -146,6 +147,253 @@ function resolveDefaultDataDir(): string {
   return path.resolve(cwd, "data");
 }
 
+export const STATIC_MIME_TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".htm": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".ico": "image/x-icon",
+  ".woff": "font/woff",
+  ".woff2": "font/woff2",
+  ".ttf": "font/ttf",
+  ".otf": "font/otf",
+  ".eot": "application/vnd.ms-fontobject",
+  ".txt": "text/plain; charset=utf-8",
+  ".map": "application/json; charset=utf-8",
+  ".xml": "application/xml; charset=utf-8",
+  ".wasm": "application/wasm",
+};
+
+export function isBackendRoute(pathname: string): boolean {
+  if (pathname === "/health" || pathname.startsWith("/health/")) return true;
+  if (pathname === "/_server" || pathname.startsWith("/_server/")) return true;
+  if (pathname === "/server" || pathname.startsWith("/server/")) return true;
+  if (pathname === "/api" || pathname.startsWith("/api/")) return true;
+  return false;
+}
+
+function resolveDefaultWebDistDir(): string {
+  const cwd = process.cwd();
+  const candidates = [
+    path.resolve(cwd, "apps/web/dist"),
+    path.resolve(cwd, "../web/dist"),
+    path.resolve(cwd, "../../apps/web/dist"),
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return path.resolve(cwd, "apps/web/dist");
+}
+
+async function serveStaticOrSpa(
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  webDistDir: string | null | undefined
+): Promise<void> {
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    res.writeHead(405, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({
+        error: "MethodNotAllowed",
+        message: "Only GET and HEAD methods are supported for static assets",
+      })
+    );
+    return;
+  }
+
+  let decodedPath: string;
+  try {
+    decodedPath = decodeURIComponent(url.pathname);
+  } catch {
+    res.writeHead(400, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "BadRequest", message: "Malformed URI path" }));
+    return;
+  }
+
+  if (decodedPath.includes("\0")) {
+    res.writeHead(400, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "BadRequest", message: "Null bytes not permitted" }));
+    return;
+  }
+
+  if (!webDistDir) {
+    res.writeHead(404, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({
+        error: "NotFound",
+        message: `Endpoint ${url.pathname} is not recognized.`,
+      })
+    );
+    return;
+  }
+
+  const normalizedBaseDir = path.resolve(webDistDir);
+  let realBaseDir: string;
+  try {
+    realBaseDir = await fs.promises.realpath(normalizedBaseDir);
+  } catch {
+    res.writeHead(503, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({
+        error: "FrontendBuildNotFound",
+        message:
+          "Frontend build directory not found. Please run 'pnpm --filter @wiremint-playground/web build'.",
+      })
+    );
+    return;
+  }
+
+  let relPath = decodedPath.replace(/^\/+/, "");
+  if (!relPath) {
+    relPath = "index.html";
+  }
+
+  const targetPath = path.resolve(normalizedBaseDir, relPath);
+  if (targetPath !== normalizedBaseDir && !targetPath.startsWith(normalizedBaseDir + path.sep)) {
+    res.writeHead(403, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "Forbidden", message: "Path traversal rejected" }));
+    return;
+  }
+
+  let stats: fs.Stats | null = null;
+  let filePathToServe: string | null = null;
+
+  try {
+    const targetStats = await fs.promises.stat(targetPath);
+    if (targetStats.isFile()) {
+      stats = targetStats;
+      filePathToServe = targetPath;
+    } else if (targetStats.isDirectory()) {
+      const indexPath = path.join(targetPath, "index.html");
+      const indexStats = await fs.promises.stat(indexPath);
+      if (indexStats.isFile()) {
+        stats = indexStats;
+        filePathToServe = indexPath;
+      }
+    }
+  } catch {
+    stats = null;
+    filePathToServe = null;
+  }
+
+  if (!filePathToServe || !stats) {
+    const hasExtension = path.extname(decodedPath).length > 0;
+    if (hasExtension) {
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "NotFound", message: `File not found: ${decodedPath}` }));
+      return;
+    }
+
+    const acceptHeader = req.headers.accept || "";
+    const isHtmlNavigation =
+      decodedPath === "/" ||
+      decodedPath === "/index.html" ||
+      acceptHeader.includes("text/html") ||
+      req.headers["sec-fetch-dest"] === "document";
+
+    if (!isHtmlNavigation) {
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          error: "Not Found",
+          message: `Endpoint ${url.pathname} is not recognized. Try /health, /_server/collections, /_server/environments, or /api/health.`,
+        })
+      );
+      return;
+    }
+
+    // SPA route fallback: serve root index.html
+    const fallbackIndex = path.join(normalizedBaseDir, "index.html");
+    try {
+      const fallbackStats = await fs.promises.stat(fallbackIndex);
+      if (fallbackStats.isFile()) {
+        stats = fallbackStats;
+        filePathToServe = fallbackIndex;
+      } else {
+        res.writeHead(503, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            error: "FrontendBuildNotFound",
+            message:
+              "Frontend index.html not found. Please run 'pnpm --filter @wiremint-playground/web build'.",
+          })
+        );
+        return;
+      }
+    } catch {
+      res.writeHead(503, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          error: "FrontendBuildNotFound",
+          message:
+            "Frontend index.html not found. Please run 'pnpm --filter @wiremint-playground/web build'.",
+        })
+      );
+      return;
+    }
+  }
+
+  // Symlink containment check: ensure the real file remains strictly inside realBaseDir
+  try {
+    const realFile = await fs.promises.realpath(filePathToServe);
+    const isContained =
+      realFile === realBaseDir ||
+      realFile.startsWith(realBaseDir + path.sep);
+    if (!isContained) {
+      res.writeHead(403, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "Forbidden", message: "Symlink traversal rejected" }));
+      return;
+    }
+  } catch {
+    res.writeHead(404, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "NotFound", message: "File not found" }));
+    return;
+  }
+
+  const ext = path.extname(filePathToServe).toLowerCase();
+  const contentType = STATIC_MIME_TYPES[ext] || "application/octet-stream";
+  const isHtml = ext === ".html" || ext === ".htm";
+
+  res.setHeader("Content-Type", contentType);
+  res.setHeader("Content-Length", stats.size);
+  res.setHeader("X-Content-Type-Options", "nosniff");
+
+  if (isHtml) {
+    res.setHeader("Cache-Control", "no-cache");
+  } else if (decodedPath.startsWith("/assets/")) {
+    res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+  } else {
+    res.setHeader("Cache-Control", "public, max-age=3600");
+  }
+
+  if (req.method === "HEAD") {
+    res.writeHead(200);
+    res.end();
+    return;
+  }
+
+  const stream = fs.createReadStream(filePathToServe);
+  stream.on("error", () => {
+    if (!res.headersSent) {
+      res.writeHead(500, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "InternalError", message: "Failed to read file" }));
+    }
+  });
+  res.writeHead(200);
+  stream.pipe(res);
+}
+
 
 export function createPlaygroundServer(optionsOrRoutesPath?: string | ServerAppOptions): ServerApp {
   const options: ServerAppOptions =
@@ -193,6 +441,11 @@ export function createPlaygroundServer(optionsOrRoutesPath?: string | ServerAppO
           ? path.join(path.dirname(options.customRoutesStoragePath), "sessions")
           : ""
         : path.resolve(dataDir, "sessions");
+
+  const webDistDir =
+    options.webDistDir !== undefined
+      ? options.webDistDir
+      : process.env.WEB_DIST_DIR ?? resolveDefaultWebDistDir();
 
 const WEAK_SECRET_PATTERNS = new Set([
   "secret",
@@ -446,18 +699,29 @@ function resolveServerEncryptionKey(
       return;
     }
 
-    // Sec-Fetch-Site check: reject cross-site requests on control plane / mutation endpoints
-    const secFetchSite = req.headers["sec-fetch-site"];
-    if (secFetchSite === "cross-site") {
-      res.writeHead(403, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: "Forbidden", message: "Cross-site requests are rejected" }));
-      return;
-    }
-
     const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
     const isSecureCookie =
       options.cookieSecure ??
       (process.env.NODE_ENV === "production" || req.headers["x-forwarded-proto"] === "https");
+
+    // Sec-Fetch-Site check: reject cross-site requests on control plane / mutation endpoints
+    const secFetchSite = req.headers["sec-fetch-site"];
+    const secFetchMode = req.headers["sec-fetch-mode"];
+    if (secFetchSite === "cross-site") {
+      const isTopLevelNavigation =
+        secFetchMode === "navigate" && (req.method === "GET" || req.method === "HEAD");
+      if (!isTopLevelNavigation) {
+        res.writeHead(403, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Forbidden", message: "Cross-site requests are rejected" }));
+        return;
+      }
+    }
+
+    // Static asset & SPA serving for frontend routes
+    if (!isBackendRoute(url.pathname)) {
+      await serveStaticOrSpa(req, res, url, webDistDir);
+      return;
+    }
 
     // ---------------------------------------------------------
     // Session Lifecycle Endpoints (M07.2 / M07.3)

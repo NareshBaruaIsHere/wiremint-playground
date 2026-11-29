@@ -1,7 +1,7 @@
 import { fileURLToPath } from "node:url";
 import { createPlaygroundServer } from "./server.js";
 
-export { createPlaygroundServer } from "./server.js";
+export { createPlaygroundServer, isBackendRoute, STATIC_MIME_TYPES } from "./server.js";
 export { createPlaygroundWiremint } from "./wiremint.js";
 export { parseAndValidateSimulation, extractUiState } from "./simulation.js";
 
@@ -16,7 +16,8 @@ const isMain = Boolean(
 
 if (isMain) {
   const port = Number(process.env.PORT || 4000);
-  const host = process.env.HOST || "127.0.0.1";
+  const defaultHost = process.env.NODE_ENV === "production" ? "0.0.0.0" : "127.0.0.1";
+  const host = process.env.HOST || defaultHost;
   const app = createPlaygroundServer();
 
   app.start(port, host).then(({ port, host }) => {

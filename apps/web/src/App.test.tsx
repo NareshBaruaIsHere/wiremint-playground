@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { App } from "./App.js";
 import { ensureHostedSession, sessionFetch, isLocalBackendUrl } from "./utils/sessionClient.js";
+import { buildApiUrl, normalizeBaseUrl, getDefaultApiBaseUrl, API_BASE_URL } from "./config.js";
 
 // @ts-expect-error - React act environment flag
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
@@ -856,5 +857,49 @@ describe("M07.3: Hosted Session Client", () => {
     await expect(ensureHostedSession("https://api.wiremint.dev")).rejects.toThrow(
       "Failed to initialize hosted session (HTTP 429): Rate limit exceeded"
     );
+  });
+
+  describe("Single-Origin & Same-Origin Configuration", () => {
+    it("handles relative and explicit base URLs in buildApiUrl and normalizeBaseUrl", () => {
+      // Relative / empty base URL
+      expect(buildApiUrl("/api/health", "")).toBe("/api/health");
+      expect(buildApiUrl("api/health", "")).toBe("/api/health");
+      expect(normalizeBaseUrl("")).toBe("");
+      expect(normalizeBaseUrl("   ")).toBe("");
+      expect(normalizeBaseUrl("/")).toBe("");
+
+      // Explicit base URL
+      expect(buildApiUrl("/api/health", "https://api.example.com/")).toBe("https://api.example.com/api/health");
+      expect(buildApiUrl("api/health", "http://127.0.0.1:4000")).toBe("http://127.0.0.1:4000/api/health");
+      expect(normalizeBaseUrl("http://127.0.0.1:4000///")).toBe("http://127.0.0.1:4000");
+
+      // Default URL exists and is string
+      expect(typeof getDefaultApiBaseUrl()).toBe("string");
+      expect(typeof API_BASE_URL).toBe("string");
+    });
+
+    it("supports relative URLs in sessionFetch for same-origin requests", async () => {
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+        const url = String(input);
+        expect(init?.credentials).toBe("include");
+        if (url === "/_server/collections") {
+          return new Response(JSON.stringify({ status: "ok", collections: [] }), { status: 200 });
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      });
+
+      const res = await sessionFetch("", "/_server/collections");
+      expect(res.status).toBe(200);
+      const data = await res.json();
+      expect(data.status).toBe("ok");
+    });
+
+    it("correctly identifies local vs hosted/remote URLs in isLocalBackendUrl", () => {
+      expect(isLocalBackendUrl("http://127.0.0.1:4000")).toBe(true);
+      expect(isLocalBackendUrl("http://localhost:5173")).toBe(true);
+      expect(isLocalBackendUrl("http://[::1]:4000")).toBe(true);
+      expect(isLocalBackendUrl("https://wiremint.onrender.com")).toBe(false);
+      expect(isLocalBackendUrl("https://example.com")).toBe(false);
+    });
   });
 });

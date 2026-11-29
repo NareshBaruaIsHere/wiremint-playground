@@ -964,11 +964,15 @@ export function App() {
       }
     }
 
+    const effectiveBase =
+      baseUrl.trim() ||
+      (typeof window !== "undefined" && window.location ? window.location.origin : "http://localhost");
+
     let targetUrl: URL;
     try {
       targetUrl = new URL(resolvedUrlString);
     } catch {
-      targetUrl = new URL(resolvedUrlString, baseUrl);
+      targetUrl = new URL(resolvedUrlString, effectiveBase);
     }
 
     resolvedParamsList.forEach((p) => {
@@ -985,7 +989,7 @@ export function App() {
     }
 
     try {
-      const isPlaygroundTarget = targetUrl.toString().startsWith(normalizedBase);
+      const isPlaygroundTarget = targetUrl.toString().startsWith(effectiveBase);
       const res = await (isPlaygroundTarget
         ? sessionFetch(normalizedBase, targetUrl.toString(), {
             method: requestConfig.method,

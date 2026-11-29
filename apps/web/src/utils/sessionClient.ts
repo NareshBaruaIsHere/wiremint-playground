@@ -8,12 +8,18 @@
 const inflightSessionInit = new Map<string, Promise<string | null>>();
 
 export function normalizeBaseUrl(rawUrl: string): string {
-  return rawUrl.trim().replace(/\/+$/, "");
+  const trimmed = rawUrl.trim();
+  if (trimmed === "" || trimmed === "/") return "";
+  return trimmed.replace(/\/+$/, "");
 }
 
 export function isLocalBackendUrl(baseUrl: string): boolean {
   try {
-    const parsed = new URL(baseUrl);
+    const effectiveUrl =
+      baseUrl.trim() ||
+      (typeof window !== "undefined" && window.location ? window.location.origin : "");
+    if (!effectiveUrl) return false;
+    const parsed = new URL(effectiveUrl);
     const host = parsed.hostname.toLowerCase();
     return host === "127.0.0.1" || host === "localhost" || host === "[::1]" || host === "::1";
   } catch {
