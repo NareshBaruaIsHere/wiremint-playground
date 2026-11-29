@@ -36,7 +36,12 @@ import {
   verifySessionToken,
   RateLimiter,
 } from "./security.js";
-import { SessionRegistry, isValidSessionId, type PlaygroundSession } from "./sessionRegistry.js";
+import {
+  SessionRegistry,
+  SessionLimitReachedError,
+  isValidSessionId,
+  type PlaygroundSession,
+} from "./sessionRegistry.js";
 import { deriveEncryptionKey, redactSecretValues } from "./cipher.js";
 
 export * from "./security.js";
@@ -61,11 +66,16 @@ export interface ServerAppOptions {
   sessionsStorageDir?: string;
   sessionTtlMs?: number;
   cleanupIntervalMs?: number;
+  maxSessions?: number;
   requireSession?: boolean;
   sessionSecret?: string;
   envEncryptionKey?: Buffer | string | null;
   cookieSecure?: boolean;
   sessionCreateRateLimit?: { maxRequests?: number; windowMs?: number };
+  apiRateLimit?: { maxRequests?: number; windowMs?: number };
+  mockApiRateLimit?: { maxRequests?: number; windowMs?: number };
+  ipApiRateLimit?: { maxRequests?: number; windowMs?: number };
+  ipMockApiRateLimit?: { maxRequests?: number; windowMs?: number };
   trustProxy?: boolean;
   allowedOrigins?: string[];
   allowedHosts?: string[];
@@ -273,6 +283,7 @@ function resolveServerEncryptionKey(
 
   const isProduction = process.env.NODE_ENV === "production";
   const envTtlMs = process.env.SESSION_TTL_MS ? Number(process.env.SESSION_TTL_MS) : undefined;
+  const envMaxSessions = process.env.MAX_SESSIONS ? Number(process.env.MAX_SESSIONS) : undefined;
   const requireSession = options.requireSession ?? process.env.REQUIRE_SESSION === "true";
   const sessionSecret = resolveServerSessionSecret(options, isProduction);
   const keyDir =
@@ -283,10 +294,101 @@ function resolveServerEncryptionKey(
       : dataDir;
   const envEncryptionKey = resolveServerEncryptionKey(options, keyDir, isProduction);
   const trustProxy = options.trustProxy ?? process.env.TRUST_PROXY === "true";
+
+  const parseLimitNum = (val: string | undefined, fallback: number): number => {
+    const n = val ? Number(val) : NaN;
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
+  };
+
   const sessionRateLimiter = new RateLimiter(
-    options.sessionCreateRateLimit?.maxRequests ?? 20,
-    options.sessionCreateRateLimit?.windowMs ?? 60_000
+    options.sessionCreateRateLimit?.maxRequests ??
+      parseLimitNum(process.env.SESSION_CREATE_RATE_LIMIT_MAX, 20),
+    options.sessionCreateRateLimit?.windowMs ??
+      parseLimitNum(process.env.SESSION_CREATE_RATE_LIMIT_WINDOW_MS, 60_000)
   );
+  const apiRateLimiter = new RateLimiter(
+    options.apiRateLimit?.maxRequests ??
+      parseLimitNum(process.env.API_RATE_LIMIT_MAX, 180),
+    options.apiRateLimit?.windowMs ??
+      parseLimitNum(process.env.API_RATE_LIMIT_WINDOW_MS, 60_000)
+  );
+  const mockApiRateLimiter = new RateLimiter(
+    options.mockApiRateLimit?.maxRequests ??
+      parseLimitNum(process.env.MOCK_API_RATE_LIMIT_MAX, 300),
+    options.mockApiRateLimit?.windowMs ??
+      parseLimitNum(process.env.MOCK_API_RATE_LIMIT_WINDOW_MS, 60_000)
+  );
+  const ipApiRateLimiter = new RateLimiter(
+    options.ipApiRateLimit?.maxRequests ??
+      parseLimitNum(process.env.IP_API_RATE_LIMIT_MAX, 600),
+    options.ipApiRateLimit?.windowMs ??
+      parseLimitNum(process.env.IP_API_RATE_LIMIT_WINDOW_MS, 60_000)
+  );
+  const ipMockApiRateLimiter = new RateLimiter(
+    options.ipMockApiRateLimit?.maxRequests ??
+      parseLimitNum(process.env.IP_MOCK_API_RATE_LIMIT_MAX, 1000),
+    options.ipMockApiRateLimit?.windowMs ??
+      parseLimitNum(process.env.IP_MOCK_API_RATE_LIMIT_WINDOW_MS, 60_000)
+  );
+
+  const checkRateLimitWithLimiter = (
+    limiter: RateLimiter,
+    rateKey: string,
+    res: ServerResponse
+  ): boolean => {
+    const check = limiter.check(rateKey);
+    if (!check.allowed) {
+      res.setHeader("Retry-After", String(check.retryAfterSeconds));
+      res.writeHead(429, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          error: "TooManyRequests",
+          message: "Rate limit exceeded. Please retry later.",
+        })
+      );
+      return false;
+    }
+    return true;
+  };
+
+  const checkIpCeilingRateLimit = (
+    pathname: string,
+    clientIp: string,
+    res: ServerResponse
+  ): boolean => {
+    if (pathname === "/health" || pathname === "/_server/health" || pathname === "/server/health") {
+      return true;
+    }
+    if (pathname.startsWith("/_server/") || pathname.startsWith("/server/")) {
+      return checkRateLimitWithLimiter(ipApiRateLimiter, `ip:${clientIp}`, res);
+    }
+    if (pathname.startsWith("/api")) {
+      return checkRateLimitWithLimiter(ipMockApiRateLimiter, `ip:${clientIp}`, res);
+    }
+    return true;
+  };
+
+  const checkEndpointRateLimit = (
+    pathname: string,
+    rateKey: string,
+    res: ServerResponse
+  ): boolean => {
+    // Health endpoints are exempt from rate limiting
+    if (pathname === "/health" || pathname === "/_server/health" || pathname === "/server/health") {
+      return true;
+    }
+
+    let limiter: RateLimiter | null = null;
+    if (pathname.startsWith("/_server/") || pathname.startsWith("/server/")) {
+      limiter = apiRateLimiter;
+    } else if (pathname.startsWith("/api")) {
+      limiter = mockApiRateLimiter;
+    }
+
+    if (!limiter) return true;
+
+    return checkRateLimitWithLimiter(limiter, rateKey, res);
+  };
 
   const sessions = new SessionRegistry({
     sessionsStorageDir: resolvedSessionsDir,
@@ -296,6 +398,7 @@ function resolveServerEncryptionKey(
     allowedOrigins,
     sessionTtlMs: options.sessionTtlMs ?? (envTtlMs && envTtlMs > 0 ? envTtlMs : undefined),
     cleanupIntervalMs: options.cleanupIntervalMs,
+    maxSessions: options.maxSessions ?? (envMaxSessions && envMaxSessions > 0 ? envMaxSessions : undefined),
     envEncryptionKey,
   });
 
@@ -379,7 +482,23 @@ function resolveServerEncryptionKey(
         return;
       }
 
-      const created = sessions.createSession();
+      let created: PlaygroundSession;
+      try {
+        created = sessions.createSession();
+      } catch (err) {
+        if (err instanceof SessionLimitReachedError) {
+          res.setHeader("Retry-After", "60");
+          res.writeHead(429, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: "MaxSessionsReached",
+              message: err.message,
+            })
+          );
+          return;
+        }
+        throw err;
+      }
       const signedToken = signSessionToken(created.id, sessionSecret);
       res.setHeader("X-Wiremint-Session", created.id);
       res.setHeader("Set-Cookie", buildSessionCookie(signedToken, { secure: isSecureCookie }));
@@ -432,8 +551,13 @@ function resolveServerEncryptionKey(
     }
 
     let session: PlaygroundSession;
+    const requestClientIp = getClientIp(req, trustProxy);
 
     if (cookieToken !== undefined) {
+      // Enforce IP-level ceiling before cookie validation so forged/invalid/expired cookies cannot bypass rate limiting
+      if (!checkIpCeilingRateLimit(url.pathname, requestClientIp, res)) {
+        return;
+      }
       const verifiedSessionId = verifySessionToken(cookieToken, sessionSecret);
       if (!verifiedSessionId) {
         res.setHeader(
@@ -502,6 +626,12 @@ function resolveServerEncryptionKey(
       }
       session = lookup.session;
     } else if (headerSessionId !== undefined) {
+      if (!checkIpCeilingRateLimit(url.pathname, requestClientIp, res)) {
+        return;
+      }
+      if (!checkEndpointRateLimit(url.pathname, `ip:${requestClientIp}`, res)) {
+        return;
+      }
       // Do not trust a bare client-provided session ID header without a signed session cookie
       if (!isValidSessionId(headerSessionId)) {
         res.writeHead(400, { "Content-Type": "application/json" });
@@ -522,6 +652,12 @@ function resolveServerEncryptionKey(
       );
       return;
     } else if (requireSession) {
+      if (!checkIpCeilingRateLimit(url.pathname, requestClientIp, res)) {
+        return;
+      }
+      if (!checkEndpointRateLimit(url.pathname, `ip:${requestClientIp}`, res)) {
+        return;
+      }
       res.writeHead(401, { "Content-Type": "application/json" });
       res.end(
         JSON.stringify({
@@ -531,7 +667,18 @@ function resolveServerEncryptionKey(
       );
       return;
     } else {
+      if (!checkIpCeilingRateLimit(url.pathname, requestClientIp, res)) {
+        return;
+      }
       session = sessions.getOrCreateLocalSession();
+    }
+
+    // Apply per-session rate limiting for authenticated sessions, or IP-based fallback for local/unauthenticated
+    const rateKey = !session.isLocalDefault
+      ? `session:${session.id}`
+      : `ip:${requestClientIp}`;
+    if (!checkEndpointRateLimit(url.pathname, rateKey, res)) {
+      return;
     }
 
     // Get current session info: GET /_server/sessions/current
@@ -572,7 +719,7 @@ function resolveServerEncryptionKey(
         );
         return;
       }
-      sessions.destroySession(session.id);
+      await sessions.destroySessionAsync(session.id);
       res.setHeader(
         "Set-Cookie",
         buildSessionCookie("", { secure: isSecureCookie, maxAgeZero: true })
@@ -1619,8 +1766,9 @@ function resolveServerEncryptionKey(
         server.once("error", reject);
       });
     },
-    stop() {
+    async stop() {
       sessions.dispose();
+      await sessions.flushPendingCleanups();
       return new Promise<void>((resolve, reject) => {
         server.close((err) => {
           if (err) reject(err);

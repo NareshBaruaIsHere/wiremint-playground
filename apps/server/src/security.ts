@@ -181,16 +181,30 @@ export function verifySessionToken(token: string | undefined, secret: string | B
 }
 
 /**
- * Lightweight in-memory fixed-window rate limiter keyed by client IP.
+ * Lightweight bounded in-memory fixed-window rate limiter keyed by session ID or client IP.
  */
 export class RateLimiter {
   private buckets: Map<string, { count: number; resetAt: number }> = new Map();
   public readonly maxRequests: number;
   public readonly windowMs: number;
+  public readonly maxBuckets: number;
 
-  constructor(maxRequests = 20, windowMs = 60_000) {
+  constructor(maxRequests = 20, windowMs = 60_000, maxBuckets = 10_000) {
     this.maxRequests = maxRequests;
     this.windowMs = windowMs;
+    this.maxBuckets = maxBuckets;
+  }
+
+  private pruneExpired(now: number): void {
+    for (const [k, v] of this.buckets.entries()) {
+      if (now >= v.resetAt) {
+        this.buckets.delete(k);
+      }
+    }
+  }
+
+  public bucketCount(): number {
+    return this.buckets.size;
   }
 
   public check(key: string): { allowed: boolean; remaining: number; retryAfterSeconds: number } {
@@ -198,6 +212,18 @@ export class RateLimiter {
     const existing = this.buckets.get(key);
 
     if (!existing || now >= existing.resetAt) {
+      if (existing) {
+        this.buckets.delete(key);
+      }
+      if (this.buckets.size >= this.maxBuckets) {
+        this.pruneExpired(now);
+        // Evict oldest entry if still at capacity
+        while (this.buckets.size >= this.maxBuckets) {
+          const oldestKey = this.buckets.keys().next().value;
+          if (oldestKey === undefined) break;
+          this.buckets.delete(oldestKey);
+        }
+      }
       this.buckets.set(key, { count: 1, resetAt: now + this.windowMs });
       return {
         allowed: true,
@@ -215,6 +241,9 @@ export class RateLimiter {
     }
 
     existing.count += 1;
+    // Refresh insertion order for LRU eviction
+    this.buckets.delete(key);
+    this.buckets.set(key, existing);
     return {
       allowed: true,
       remaining: Math.max(0, this.maxRequests - existing.count),

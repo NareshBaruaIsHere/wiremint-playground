@@ -80,6 +80,13 @@ No `.env` file is required for local development.
 - **`SESSION_SECRET`**: **Required in production (`NODE_ENV=production`)** — minimum 32 characters used for HMAC-SHA256 session cookie signing. Startup fails if missing or weak in production (in local development, an ephemeral per-process secret is generated if omitted).
 - **`ENV_ENCRYPTION_KEY`**: **Required in production (`NODE_ENV=production`)** — minimum 32 characters (or 64 hex chars) used for AES-256-GCM authenticated encryption of `isSecret: true` environment variables at rest. In local development, a gitignored `.wiremint-key` file is auto-generated under `data/` if omitted.
 - **`SESSION_TTL_MS`**: Optional idle session expiration in milliseconds (default: `1800000` / 30 minutes).
+- **`MAX_SESSIONS`**: Maximum concurrent active hosted sessions (default: `100`). New session creations return HTTP `429` once reached without evicting active sessions.
+- **`TRUST_PROXY`**: Set `TRUST_PROXY=true` only when running behind a trusted reverse proxy/PaaS so `X-Forwarded-For` is used for IP rate limiting (default: `false`).
+- **`SESSION_CREATE_RATE_LIMIT_MAX`** / **`SESSION_CREATE_RATE_LIMIT_WINDOW_MS`**: Session creation limit per IP (default: `20` requests per `60000` ms).
+- **`API_RATE_LIMIT_MAX`** / **`API_RATE_LIMIT_WINDOW_MS`**: Control-plane (`/_server/*`) rate limit per session or local IP (default: `180` requests per `60000` ms).
+- **`MOCK_API_RATE_LIMIT_MAX`** / **`MOCK_API_RATE_LIMIT_WINDOW_MS`**: Mock API (`/api/*`) rate limit per session or local IP (default: `300` requests per `60000` ms).
+- **`IP_API_RATE_LIMIT_MAX`** / **`IP_API_RATE_LIMIT_WINDOW_MS`**: Aggregate IP-level ceiling on `/_server/*` across all sessions and invalid-cookie requests from the same IP (default: `600` requests per `60000` ms).
+- **`IP_MOCK_API_RATE_LIMIT_MAX`** / **`IP_MOCK_API_RATE_LIMIT_WINDOW_MS`**: Aggregate IP-level ceiling on `/api/*` across all sessions from the same IP (default: `1000` requests per `60000` ms). Health endpoints (`/health`, `/_server/health`) are exempt.
 
 Generate strong secrets for production using Node.js:
 ```bash

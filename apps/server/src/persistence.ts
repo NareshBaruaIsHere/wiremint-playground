@@ -86,6 +86,7 @@ export class AtomicFileStore {
         if (!fs.existsSync(dir)) {
           await fs.promises.mkdir(dir, { recursive: true });
         }
+        if (this.closed) return;
         const data = serialize();
         await fs.promises.writeFile(tempFile, data, "utf8");
         if (this.closed) {

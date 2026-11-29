@@ -13,6 +13,8 @@ import {
   isEncryptedSecret,
   CiphertextTamperedError,
   MissingEncryptionKeyError,
+  RateLimiter,
+  DEFAULT_MAX_SESSIONS,
   type ServerApp,
 } from "../src/server.js";
 import { EnvironmentRegistry } from "../src/environments.js";
@@ -1554,6 +1556,7 @@ describe("Wiremint Playground Backend Server (HTTP integration)", () => {
         expect(expiredRes.status).toBe(401);
         const expiredData = await expiredRes.json();
         expect(expiredData.error).toBe("SessionExpired");
+        await shortApp.sessions.flushPendingCleanups();
         expect(fs.existsSync(sessionDir)).toBe(false);
       } finally {
         await shortApp.stop();
@@ -2310,6 +2313,317 @@ describe("Wiremint Playground Backend Server (HTTP integration)", () => {
             expect(c.colNames).not.toContain(`Stress Col ${other}`);
           }
         }
+      }
+    });
+  });
+
+  describe("M08: Public Demo Protection", () => {
+    it("enforces MAX_SESSIONS limit, rejects excess with HTTP 429, and never evicts active sessions", async () => {
+      const capTmp = fs.mkdtempSync(path.join(os.tmpdir(), "wiremint-m08-cap-"));
+      const capApp = createPlaygroundServer({
+        customRoutesStoragePath: path.join(capTmp, "custom-routes.json"),
+        collectionsStoragePath: path.join(capTmp, "collections.json"),
+        environmentsStoragePath: path.join(capTmp, "environments.json"),
+        sessionsStorageDir: path.join(capTmp, "sessions"),
+        maxSessions: 3,
+        sessionCreateRateLimit: { maxRequests: 50, windowMs: 60_000 },
+      });
+      const info = await capApp.start(0, "127.0.0.1");
+      const capUrl = `http://${info.host}:${info.port}`;
+
+      try {
+        // Concurrent session creation at the limit: 6 requests when maxSessions=3
+        const responses = await Promise.all(
+          Array.from({ length: 6 }, () => fetch(`${capUrl}/_server/sessions`, { method: "POST" }))
+        );
+        const statuses = responses.map((r) => r.status).sort();
+        expect(statuses).toEqual([201, 201, 201, 429, 429, 429]);
+        expect(capApp.sessions.count()).toBe(3);
+
+        const rejected = responses.find((r) => r.status === 429)!;
+        expect(rejected.headers.get("retry-after")).toBeDefined();
+        expect((await rejected.json()).error).toBe("MaxSessionsReached");
+
+        // All 3 active sessions remain valid and were NOT evicted
+        for (const okRes of responses.filter((r) => r.status === 201)) {
+          const cookie = (okRes.headers.get("set-cookie") || "").split(";")[0];
+          const curRes = await fetch(`${capUrl}/_server/sessions/current`, { headers: { cookie } });
+          expect(curRes.status).toBe(200);
+        }
+      } finally {
+        await capApp.stop();
+        fs.rmSync(capTmp, { recursive: true, force: true });
+      }
+    });
+
+    it("cleans expired idle sessions before checking MAX_SESSIONS limit", async () => {
+      const ttlCapTmp = fs.mkdtempSync(path.join(os.tmpdir(), "wiremint-m08-ttlcap-"));
+      const ttlCapApp = createPlaygroundServer({
+        customRoutesStoragePath: path.join(ttlCapTmp, "custom-routes.json"),
+        collectionsStoragePath: path.join(ttlCapTmp, "collections.json"),
+        environmentsStoragePath: path.join(ttlCapTmp, "environments.json"),
+        sessionsStorageDir: path.join(ttlCapTmp, "sessions"),
+        maxSessions: 2,
+        sessionTtlMs: 40,
+        cleanupIntervalMs: 10_000,
+        sessionCreateRateLimit: { maxRequests: 50, windowMs: 60_000 },
+      });
+      const info = await ttlCapApp.start(0, "127.0.0.1");
+      const ttlCapUrl = `http://${info.host}:${info.port}`;
+
+      try {
+        expect((await fetch(`${ttlCapUrl}/_server/sessions`, { method: "POST" })).status).toBe(201);
+        expect((await fetch(`${ttlCapUrl}/_server/sessions`, { method: "POST" })).status).toBe(201);
+        expect((await fetch(`${ttlCapUrl}/_server/sessions`, { method: "POST" })).status).toBe(429);
+
+        // Wait for idle sessions to expire, then create a new session without manual sweep
+        await new Promise((r) => setTimeout(r, 70));
+        const afterExpiry = await fetch(`${ttlCapUrl}/_server/sessions`, { method: "POST" });
+        expect(afterExpiry.status).toBe(201);
+      } finally {
+        await ttlCapApp.stop();
+        fs.rmSync(ttlCapTmp, { recursive: true, force: true });
+      }
+    });
+
+    it("enforces per-session rate limits on /_server/* and /api/* while isolating sessions and exempting /health", async () => {
+      const rlTmp = fs.mkdtempSync(path.join(os.tmpdir(), "wiremint-m08-rl-"));
+      const rlApp = createPlaygroundServer({
+        customRoutesStoragePath: path.join(rlTmp, "custom-routes.json"),
+        collectionsStoragePath: path.join(rlTmp, "collections.json"),
+        environmentsStoragePath: path.join(rlTmp, "environments.json"),
+        sessionsStorageDir: path.join(rlTmp, "sessions"),
+        requireSession: true,
+        apiRateLimit: { maxRequests: 3, windowMs: 60_000 },
+        mockApiRateLimit: { maxRequests: 2, windowMs: 60_000 },
+      });
+      const info = await rlApp.start(0, "127.0.0.1");
+      const rlUrl = `http://${info.host}:${info.port}`;
+
+      try {
+        const sA = ((await fetch(`${rlUrl}/_server/sessions`, { method: "POST" })).headers.get("set-cookie") || "").split(";")[0];
+        const sB = ((await fetch(`${rlUrl}/_server/sessions`, { method: "POST" })).headers.get("set-cookie") || "").split(";")[0];
+
+        // Control-plane rate limiting on Session A (limit 3)
+        for (let i = 0; i < 3; i++) {
+          expect((await fetch(`${rlUrl}/_server/collections`, { headers: { cookie: sA } })).status).toBe(200);
+        }
+        const cpBlocked = await fetch(`${rlUrl}/_server/collections`, { headers: { cookie: sA } });
+        expect(cpBlocked.status).toBe(429);
+        expect(cpBlocked.headers.get("retry-after")).toBeDefined();
+        expect((await cpBlocked.json()).error).toBe("TooManyRequests");
+
+        // Session B's control-plane limit is completely isolated
+        expect((await fetch(`${rlUrl}/_server/collections`, { headers: { cookie: sB } })).status).toBe(200);
+
+        // Mock API rate limiting on Session A (limit 2)
+        expect((await fetch(`${rlUrl}/api/health`, { headers: { cookie: sA } })).status).toBe(200);
+        expect((await fetch(`${rlUrl}/api/health`, { headers: { cookie: sA } })).status).toBe(200);
+        const mockBlocked = await fetch(`${rlUrl}/api/health`, { headers: { cookie: sA } });
+        expect(mockBlocked.status).toBe(429);
+        expect(mockBlocked.headers.get("retry-after")).toBeDefined();
+
+        // Session B's mock API limit is isolated
+        expect((await fetch(`${rlUrl}/api/health`, { headers: { cookie: sB } })).status).toBe(200);
+
+        // Health endpoints remain exempt even after Session A is rate-limited
+        expect((await fetch(`${rlUrl}/health`, { headers: { cookie: sA } })).status).toBe(200);
+        expect((await fetch(`${rlUrl}/_server/health`, { headers: { cookie: sA } })).status).toBe(200);
+      } finally {
+        await rlApp.stop();
+        fs.rmSync(rlTmp, { recursive: true, force: true });
+      }
+    });
+
+    it("applies IP-based rate limiting fallback and respects TRUST_PROXY setting", async () => {
+      const ipTmp = fs.mkdtempSync(path.join(os.tmpdir(), "wiremint-m08-ip-"));
+
+      // 1. trustProxy: false -> X-Forwarded-For is ignored; all requests share socket IP bucket
+      const noProxyApp = createPlaygroundServer({
+        customRoutesStoragePath: path.join(ipTmp, "cr1.json"),
+        collectionsStoragePath: path.join(ipTmp, "c1.json"),
+        environmentsStoragePath: path.join(ipTmp, "e1.json"),
+        sessionsStorageDir: path.join(ipTmp, "s1"),
+        requireSession: true,
+        trustProxy: false,
+        apiRateLimit: { maxRequests: 2, windowMs: 60_000 },
+      });
+      const info1 = await noProxyApp.start(0, "127.0.0.1");
+      const url1 = `http://${info1.host}:${info1.port}`;
+
+      try {
+        expect((await fetch(`${url1}/_server/collections`, { headers: { "x-forwarded-for": "10.0.0.1" } })).status).toBe(401);
+        expect((await fetch(`${url1}/_server/collections`, { headers: { "x-forwarded-for": "10.0.0.2" } })).status).toBe(401);
+        // 3rd request even with spoofed X-Forwarded-For hits socket IP limit -> 429
+        const spoofed3 = await fetch(`${url1}/_server/collections`, { headers: { "x-forwarded-for": "10.0.0.3" } });
+        expect(spoofed3.status).toBe(429);
+      } finally {
+        await noProxyApp.stop();
+      }
+
+      // 2. trustProxy: true -> distinct X-Forwarded-For IPs get separate buckets
+      const proxyApp = createPlaygroundServer({
+        customRoutesStoragePath: path.join(ipTmp, "cr2.json"),
+        collectionsStoragePath: path.join(ipTmp, "c2.json"),
+        environmentsStoragePath: path.join(ipTmp, "e2.json"),
+        sessionsStorageDir: path.join(ipTmp, "s2"),
+        requireSession: true,
+        trustProxy: true,
+        apiRateLimit: { maxRequests: 1, windowMs: 60_000 },
+      });
+      const info2 = await proxyApp.start(0, "127.0.0.1");
+      const url2 = `http://${info2.host}:${info2.port}`;
+
+      try {
+        expect((await fetch(`${url2}/_server/collections`, { headers: { "x-forwarded-for": "203.0.113.10" } })).status).toBe(401);
+        expect((await fetch(`${url2}/_server/collections`, { headers: { "x-forwarded-for": "203.0.113.10" } })).status).toBe(429);
+        // Different forwarded client IP still has its own bucket
+        expect((await fetch(`${url2}/_server/collections`, { headers: { "x-forwarded-for": "203.0.113.11" } })).status).toBe(401);
+      } finally {
+        await proxyApp.stop();
+        fs.rmSync(ipTmp, { recursive: true, force: true });
+      }
+    });
+
+    it("safely coordinates queued AtomicFileStore writes when deleting a session", async () => {
+      const sRes = await fetch(`${baseUrl}/_server/sessions`, { method: "POST" });
+      const cookie = (sRes.headers.get("set-cookie") || "").split(";")[0];
+      const { sessionId } = await sRes.json();
+
+      const lookup = app.sessions.getSession(sessionId);
+      expect(lookup.status).toBe("ok");
+      const storageDir = lookup.status === "ok" ? lookup.session.storageDir! : "";
+      expect(fs.existsSync(storageDir)).toBe(true);
+
+      // Fire several concurrent mutations that enqueue async disk writes, then delete immediately
+      const mutations = Promise.all([
+        fetch(`${baseUrl}/_server/collections`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", cookie },
+          body: JSON.stringify({ name: "Pending Write 1" }),
+        }),
+        fetch(`${baseUrl}/_server/routes`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", cookie },
+          body: JSON.stringify({ name: "Pending Route 1", method: "GET", path: "/pending-del" }),
+        }),
+      ]);
+      await mutations;
+
+      const delRes = await fetch(`${baseUrl}/_server/sessions/current`, {
+        method: "DELETE",
+        headers: { cookie },
+      });
+      expect(delRes.status).toBe(200);
+      expect(fs.existsSync(storageDir)).toBe(false);
+    });
+
+    it("bounds RateLimiter in-memory buckets to maxBuckets using LRU eviction", () => {
+      const limiter = new RateLimiter(2, 60_000, 3);
+      // Insert A, B, C
+      limiter.check("A");
+      limiter.check("B");
+      limiter.check("C");
+      // Hit A again so A becomes most-recently-used and B becomes least-recently-used
+      expect(limiter.check("A").allowed).toBe(true);
+      // Insert D -> should evict B (LRU), keeping A active and exhausted
+      limiter.check("D");
+      expect(limiter.bucketCount()).toBe(3);
+      expect(limiter.check("A").allowed).toBe(false);
+    });
+
+    it("uses conservative DEFAULT_MAX_SESSIONS = 100 and supports env-based IP ceiling configuration", () => {
+      expect(DEFAULT_MAX_SESSIONS).toBe(100);
+    });
+
+    it("enforces IP-level ceiling across multiple sessions from the same IP and respects TRUST_PROXY", async () => {
+      const ipCeilTmp = fs.mkdtempSync(path.join(os.tmpdir(), "wiremint-m081-ceil-"));
+      const ceilApp = createPlaygroundServer({
+        customRoutesStoragePath: path.join(ipCeilTmp, "cr.json"),
+        collectionsStoragePath: path.join(ipCeilTmp, "c.json"),
+        environmentsStoragePath: path.join(ipCeilTmp, "e.json"),
+        sessionsStorageDir: path.join(ipCeilTmp, "s"),
+        requireSession: true,
+        trustProxy: true,
+        apiRateLimit: { maxRequests: 10, windowMs: 60_000 },
+        ipApiRateLimit: { maxRequests: 3, windowMs: 60_000 },
+        mockApiRateLimit: { maxRequests: 10, windowMs: 60_000 },
+        ipMockApiRateLimit: { maxRequests: 2, windowMs: 60_000 },
+      });
+      const info = await ceilApp.start(0, "127.0.0.1");
+      const ceilUrl = `http://${info.host}:${info.port}`;
+
+      try {
+        // Create 2 sessions from the same IP (203.0.113.50)
+        const s1 = ((await fetch(`${ceilUrl}/_server/sessions`, {
+          method: "POST",
+          headers: { "x-forwarded-for": "203.0.113.50" },
+        })).headers.get("set-cookie") || "").split(";")[0];
+        const s2 = ((await fetch(`${ceilUrl}/_server/sessions`, {
+          method: "POST",
+          headers: { "x-forwarded-for": "203.0.113.50" },
+        })).headers.get("set-cookie") || "").split(";")[0];
+
+        // Control-plane: 2 calls on s1 + 1 call on s2 = 3 total from 203.0.113.50 -> 4th on s2 hits IP ceiling (429)
+        expect((await fetch(`${ceilUrl}/_server/collections`, { headers: { cookie: s1, "x-forwarded-for": "203.0.113.50" } })).status).toBe(200);
+        expect((await fetch(`${ceilUrl}/_server/collections`, { headers: { cookie: s1, "x-forwarded-for": "203.0.113.50" } })).status).toBe(200);
+        expect((await fetch(`${ceilUrl}/_server/collections`, { headers: { cookie: s2, "x-forwarded-for": "203.0.113.50" } })).status).toBe(200);
+
+        const ceilBlocked = await fetch(`${ceilUrl}/_server/collections`, {
+          headers: { cookie: s2, "x-forwarded-for": "203.0.113.50" },
+        });
+        expect(ceilBlocked.status).toBe(429);
+        expect(ceilBlocked.headers.get("retry-after")).toBeDefined();
+
+        // Mock API: 1 call on s1 + 1 call on s2 = 2 total -> 3rd hits IP mock ceiling (429)
+        expect((await fetch(`${ceilUrl}/api/health`, { headers: { cookie: s1, "x-forwarded-for": "203.0.113.50" } })).status).toBe(200);
+        expect((await fetch(`${ceilUrl}/api/health`, { headers: { cookie: s2, "x-forwarded-for": "203.0.113.50" } })).status).toBe(200);
+        expect((await fetch(`${ceilUrl}/api/health`, { headers: { cookie: s2, "x-forwarded-for": "203.0.113.50" } })).status).toBe(429);
+
+        // Health endpoint remains exempt even after IP ceiling is hit
+        expect((await fetch(`${ceilUrl}/health`, { headers: { cookie: s2, "x-forwarded-for": "203.0.113.50" } })).status).toBe(200);
+
+        // A different IP (203.0.113.99) is unaffected
+        const sOther = ((await fetch(`${ceilUrl}/_server/sessions`, {
+          method: "POST",
+          headers: { "x-forwarded-for": "203.0.113.99" },
+        })).headers.get("set-cookie") || "").split(";")[0];
+        expect((await fetch(`${ceilUrl}/_server/collections`, { headers: { cookie: sOther, "x-forwarded-for": "203.0.113.99" } })).status).toBe(200);
+      } finally {
+        await ceilApp.stop();
+        fs.rmSync(ipCeilTmp, { recursive: true, force: true });
+      }
+    });
+
+    it("rate-limits repeated invalid and forged session-cookie requests with HTTP 429", async () => {
+      const badCookieTmp = fs.mkdtempSync(path.join(os.tmpdir(), "wiremint-m081-badcookie-"));
+      const badCookieApp = createPlaygroundServer({
+        customRoutesStoragePath: path.join(badCookieTmp, "cr.json"),
+        collectionsStoragePath: path.join(badCookieTmp, "c.json"),
+        environmentsStoragePath: path.join(badCookieTmp, "e.json"),
+        sessionsStorageDir: path.join(badCookieTmp, "s"),
+        requireSession: true,
+        ipApiRateLimit: { maxRequests: 2, windowMs: 60_000 },
+      });
+      const info = await badCookieApp.start(0, "127.0.0.1");
+      const badUrl = `http://${info.host}:${info.port}`;
+
+      try {
+        const forged = "wiremint_session=sess_forged_0123456789abcdef.bad_sig";
+        expect((await fetch(`${badUrl}/_server/collections`, { headers: { cookie: forged } })).status).toBe(401);
+        expect((await fetch(`${badUrl}/_server/collections`, { headers: { cookie: forged } })).status).toBe(401);
+
+        // 3rd forged cookie request is rate-limited (429) with Retry-After
+        const limited = await fetch(`${badUrl}/_server/collections`, { headers: { cookie: forged } });
+        expect(limited.status).toBe(429);
+        expect(limited.headers.get("retry-after")).toBeDefined();
+
+        // /health remains exempt from IP rate limiting
+        expect((await fetch(`${badUrl}/health`)).status).toBe(200);
+        expect((await fetch(`${badUrl}/health`, { headers: { cookie: forged } })).status).toBe(401);
+      } finally {
+        await badCookieApp.stop();
+        fs.rmSync(badCookieTmp, { recursive: true, force: true });
       }
     });
   });

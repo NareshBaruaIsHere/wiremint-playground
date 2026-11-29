@@ -10,6 +10,14 @@ import { EnvironmentRegistry } from "./environments.js";
 const SESSION_ID_REGEX = /^sess_[A-Za-z0-9_-]{16,64}$/;
 export const DEFAULT_SESSION_TTL_MS = 30 * 60 * 1000; // 30 minutes
 export const DEFAULT_CLEANUP_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
+export const DEFAULT_MAX_SESSIONS = 100;
+
+export class SessionLimitReachedError extends Error {
+  constructor(maxSessions: number) {
+    super(`Maximum active session limit (${maxSessions}) reached. Please try again later.`);
+    this.name = "SessionLimitReachedError";
+  }
+}
 
 export interface PlaygroundSession {
   id: string;
@@ -39,6 +47,8 @@ export interface SessionRegistryOptions {
   sessionTtlMs?: number;
   /** Interval for sweeping expired sessions in milliseconds (default: 5 minutes). */
   cleanupIntervalMs?: number;
+  /** Maximum concurrent active non-local sessions (default: 100). */
+  maxSessions?: number;
   /** Encryption key for secret environment variables. */
   envEncryptionKey?: Buffer | string | null;
 }
@@ -74,6 +84,7 @@ export class SessionRegistry {
   private sessions: Map<string, PlaygroundSession> = new Map();
   private localDefaultSession: PlaygroundSession | null = null;
   private cleanupTimer: ReturnType<typeof setInterval> | null = null;
+  private pendingCleanups: Set<Promise<void>> = new Set();
 
   private readonly sessionsStorageDir: string | null;
   private readonly localRoutesPath?: string;
@@ -82,6 +93,7 @@ export class SessionRegistry {
   private readonly allowedOrigins?: string[];
   private readonly envEncryptionKey?: Buffer | string | null;
   public readonly sessionTtlMs: number;
+  public readonly maxSessions: number;
 
   constructor(options: SessionRegistryOptions = {}) {
     this.sessionsStorageDir =
@@ -97,6 +109,10 @@ export class SessionRegistry {
       options.sessionTtlMs !== undefined && options.sessionTtlMs > 0
         ? options.sessionTtlMs
         : DEFAULT_SESSION_TTL_MS;
+    this.maxSessions =
+      options.maxSessions !== undefined && options.maxSessions > 0
+        ? Math.floor(options.maxSessions)
+        : DEFAULT_MAX_SESSIONS;
 
     const cleanupIntervalMs =
       options.cleanupIntervalMs !== undefined && options.cleanupIntervalMs > 0
@@ -174,6 +190,13 @@ export class SessionRegistry {
    * Creates a brand-new, isolated session with its own WiremintInstance and registries.
    */
   public createSession(): PlaygroundSession {
+    // Clean expired idle sessions before enforcing the maximum session cap
+    this.cleanupExpiredSessions();
+
+    if (this.sessions.size >= this.maxSessions) {
+      throw new SessionLimitReachedError(this.maxSessions);
+    }
+
     const sessionId = generateSecureSessionId();
     const now = Date.now();
     const storageDir = this.resolveSessionStorageDir(sessionId);
@@ -257,11 +280,11 @@ export class SessionRegistry {
 
   /**
    * Removes a session from memory, closes its persistence stores to prevent
-   * racing writes, and deletes its isolated session storage directory if present.
+   * racing writes, awaits pending writes, and deletes its isolated session storage directory.
    */
-  public destroySession(sessionId: string): boolean {
+  public destroySessionAsync(sessionId: string): Promise<boolean> {
     if (!isValidSessionId(sessionId)) {
-      return false;
+      return Promise.resolve(false);
     }
 
     const existing = this.sessions.get(sessionId);
@@ -275,15 +298,44 @@ export class SessionRegistry {
     }
 
     const dirToClean = existing?.storageDir ?? this.resolveSessionStorageDir(sessionId);
-    if (dirToClean && fs.existsSync(dirToClean)) {
-      try {
-        fs.rmSync(dirToClean, { recursive: true, force: true });
-      } catch (err) {
-        console.warn(`[SessionRegistry] Failed to remove session directory ${dirToClean}:`, err);
+    const cleanupTask = (async () => {
+      if (existing) {
+        await Promise.allSettled([
+          existing.customRoutes.flushWrites(),
+          existing.collections.flushWrites(),
+          existing.environments.flushWrites(),
+        ]);
       }
-    }
 
-    return deleted;
+      if (dirToClean && fs.existsSync(dirToClean)) {
+        try {
+          await fs.promises.rm(dirToClean, { recursive: true, force: true });
+        } catch (err) {
+          console.warn(`[SessionRegistry] Failed to remove session directory ${dirToClean}:`, err);
+        }
+      }
+    })();
+
+    this.pendingCleanups.add(cleanupTask);
+    cleanupTask.finally(() => {
+      this.pendingCleanups.delete(cleanupTask);
+    });
+
+    return cleanupTask.then(() => deleted);
+  }
+
+  public destroySession(sessionId: string): boolean {
+    if (!isValidSessionId(sessionId)) {
+      return false;
+    }
+    const existed = this.sessions.has(sessionId);
+    void this.destroySessionAsync(sessionId);
+    return existed;
+  }
+
+  public async flushPendingCleanups(): Promise<void> {
+    if (this.pendingCleanups.size === 0) return;
+    await Promise.allSettled(Array.from(this.pendingCleanups));
   }
 
   /**
