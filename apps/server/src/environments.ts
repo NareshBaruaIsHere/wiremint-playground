@@ -1,5 +1,15 @@
 import fs from "node:fs";
-import path from "node:path";
+import { AtomicFileStore } from "./persistence.js";
+import {
+  SECRET_MASK,
+  MissingEncryptionKeyError,
+  deriveEncryptionKey,
+  encryptSecret,
+  decryptSecret,
+  isEncryptedSecret,
+} from "./cipher.js";
+
+export { SECRET_MASK, MissingEncryptionKeyError } from "./cipher.js";
 
 export interface EnvironmentVariable {
   id: string;
@@ -149,31 +159,65 @@ export class EnvironmentRegistry {
   private environments: Map<string, Environment> = new Map();
   private activeId: string = "env_local";
   private storageFilePath: string | null = null;
+  private encryptionKey: Buffer | null = null;
+  private store: AtomicFileStore;
 
-  constructor(storageFilePath?: string) {
+  constructor(storageFilePath?: string, encryptionKey?: Buffer | string | null) {
+    this.store = new AtomicFileStore(storageFilePath);
+    if (encryptionKey === null) {
+      this.encryptionKey = null;
+    } else if (Buffer.isBuffer(encryptionKey)) {
+      this.encryptionKey = encryptionKey;
+    } else if (typeof encryptionKey === "string") {
+      this.encryptionKey = deriveEncryptionKey(encryptionKey);
+    } else if (process.env.ENV_ENCRYPTION_KEY && process.env.ENV_ENCRYPTION_KEY.trim()) {
+      this.encryptionKey = deriveEncryptionKey(process.env.ENV_ENCRYPTION_KEY);
+    } else {
+      this.encryptionKey = null;
+    }
+
     if (storageFilePath) {
       this.storageFilePath = storageFilePath;
       this.loadFromDisk();
     } else {
       for (const env of DEFAULT_ENVIRONMENTS_SEED) {
-        this.environments.set(env.id, { ...env, variables: [...env.variables] });
+        this.environments.set(env.id, structuredClone(env));
       }
     }
   }
 
-  private normalizeVariables(variables?: any[]): EnvironmentVariable[] {
+  private normalizeVariables(
+    variables?: any[],
+    existingVariables: EnvironmentVariable[] = []
+  ): EnvironmentVariable[] {
     if (!Array.isArray(variables)) return [];
     return variables.map((v, idx) => {
       const id =
         v && typeof v.id === "string" && v.id.trim() && !v.id.startsWith("tmp_")
           ? v.id.trim()
           : `var_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}_${idx}`;
+      const key = typeof v?.key === "string" ? v.key.trim() : "";
+      const isSecret = Boolean(v?.isSecret);
+      let value = v?.value !== undefined && v?.value !== null ? String(v.value) : "";
+
+      if (isSecret) {
+        if (value === SECRET_MASK) {
+          // Preserve existing stored secret without overwriting with mask placeholder
+          const existing = existingVariables.find(
+            (ev) => (id && ev.id === id) || (key && ev.key.toLowerCase() === key.toLowerCase())
+          );
+          value = existing && existing.isSecret ? existing.value : "";
+        } else if (value.length > 0 && !isEncryptedSecret(value)) {
+          value = encryptSecret(value, this.encryptionKey);
+        }
+      }
+
       return {
         id,
-        key: typeof v?.key === "string" ? v.key.trim() : "",
-        value: v?.value !== undefined && v?.value !== null ? String(v.value) : "",
+        key,
+        value,
         enabled: v?.enabled !== false,
-        isSecret: Boolean(v?.isSecret),
+        isSecret,
         description: typeof v?.description === "string" ? v.description : undefined,
       };
     });
@@ -191,9 +235,21 @@ export class EnvironmentRegistry {
             const list = Array.isArray(parsed.environments) ? parsed.environments : [];
             for (const item of list) {
               if (item && typeof item === "object" && item.id && item.name) {
+                const rawVars = Array.isArray(item.variables) ? item.variables : [];
+                const normalizedVars: EnvironmentVariable[] = rawVars.map((v: any, idx: number) => ({
+                  id:
+                    v && typeof v.id === "string" && v.id.trim() && !v.id.startsWith("tmp_")
+                      ? v.id.trim()
+                      : `var_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}_${idx}`,
+                  key: typeof v?.key === "string" ? v.key.trim() : "",
+                  value: v?.value !== undefined && v?.value !== null ? String(v.value) : "",
+                  enabled: v?.enabled !== false,
+                  isSecret: Boolean(v?.isSecret),
+                  description: typeof v?.description === "string" ? v.description : undefined,
+                }));
                 this.environments.set(item.id, {
                   ...item,
-                  variables: this.normalizeVariables(item.variables),
+                  variables: normalizedVars,
                 });
               }
             }
@@ -202,51 +258,145 @@ export class EnvironmentRegistry {
             }
           }
         }
+
+        // Automatically migrate any legacy plaintext secrets if encryption key is available
+        if (this.encryptionKey) {
+          this.migratePlaintextSecrets();
+        }
       } else {
         // Seed initial environments
         for (const env of DEFAULT_ENVIRONMENTS_SEED) {
-          this.environments.set(env.id, { ...env, variables: [...env.variables] });
+          this.environments.set(env.id, structuredClone(env));
         }
         this.activeId = "env_local";
-        this.saveToDisk();
+        this.store.writeSync(() =>
+          JSON.stringify(
+            {
+              activeId: this.activeId,
+              environments: Array.from(this.environments.values()),
+            },
+            null,
+            2
+          )
+        );
       }
     } catch (err) {
       console.warn(`[EnvironmentRegistry] Could not load persisted environments from ${this.storageFilePath}:`, err);
       if (this.environments.size === 0) {
         for (const env of DEFAULT_ENVIRONMENTS_SEED) {
-          this.environments.set(env.id, { ...env, variables: [...env.variables] });
+          this.environments.set(env.id, structuredClone(env));
         }
       }
     }
   }
 
-  private saveToDisk(): void {
-    if (!this.storageFilePath) return;
-
-    try {
-      const dir = path.dirname(this.storageFilePath);
-      if (!fs.existsSync(dir)) {
-        fs.mkdirSync(dir, { recursive: true });
+  /**
+   * Idempotently encrypts any plaintext secret variables (isSecret: true) in memory and on disk.
+   * Creates a .bak backup of the existing persistence file before writing if not already backed up.
+   */
+  public migratePlaintextSecrets(): { migratedCount: number; backupPath?: string } {
+    let needsMigration = false;
+    for (const env of this.environments.values()) {
+      for (const v of env.variables) {
+        if (v.isSecret && v.value && !isEncryptedSecret(v.value) && v.value !== SECRET_MASK) {
+          needsMigration = true;
+          break;
+        }
       }
-
-      const tempFile = `${this.storageFilePath}.tmp.${Date.now()}`;
-      const payload = {
-        activeId: this.activeId,
-        environments: Array.from(this.environments.values()),
-      };
-      fs.writeFileSync(tempFile, JSON.stringify(payload, null, 2), "utf8");
-      fs.renameSync(tempFile, this.storageFilePath);
-    } catch (err) {
-      console.error(`[EnvironmentRegistry] Failed to persist environments to ${this.storageFilePath}:`, err);
+      if (needsMigration) break;
     }
+
+    if (!needsMigration) {
+      return { migratedCount: 0 };
+    }
+
+    if (!this.encryptionKey) {
+      throw new MissingEncryptionKeyError(
+        "Cannot migrate plaintext secrets without ENV_ENCRYPTION_KEY."
+      );
+    }
+
+    let backupPath: string | undefined;
+    if (this.storageFilePath && fs.existsSync(this.storageFilePath)) {
+      const candidateBackup = `${this.storageFilePath}.bak`;
+      if (!fs.existsSync(candidateBackup)) {
+        fs.copyFileSync(this.storageFilePath, candidateBackup);
+      }
+      backupPath = candidateBackup;
+    }
+
+    let migratedCount = 0;
+    for (const env of this.environments.values()) {
+      for (const v of env.variables) {
+        if (v.isSecret && v.value && !isEncryptedSecret(v.value) && v.value !== SECRET_MASK) {
+          v.value = encryptSecret(v.value, this.encryptionKey);
+          migratedCount++;
+        }
+      }
+    }
+
+    if (migratedCount > 0) {
+      this.store.writeSync(() =>
+        JSON.stringify(
+          {
+            activeId: this.activeId,
+            environments: Array.from(this.environments.values()),
+          },
+          null,
+          2
+        )
+      );
+    }
+
+    return { migratedCount, backupPath };
+  }
+
+  private saveToDisk(): void {
+    this.store.enqueueWrite(() =>
+      JSON.stringify(
+        {
+          activeId: this.activeId,
+          environments: Array.from(this.environments.values()),
+        },
+        null,
+        2
+      )
+    );
+  }
+
+  public flushWrites(): Promise<void> {
+    return this.store.flush();
+  }
+
+  public closePersistence(): void {
+    this.store.markClosed();
+  }
+
+  public maskEnvironment(env: Environment): Environment {
+    return {
+      ...env,
+      variables: env.variables.map((v) => ({
+        ...v,
+        value: v.isSecret && v.value ? SECRET_MASK : v.value,
+      })),
+    };
   }
 
   public list(): Environment[] {
     return Array.from(this.environments.values());
   }
 
+  public listMasked(): Environment[] {
+    return this.list().map((e) => this.maskEnvironment(e));
+  }
+
   public get(id: string): Environment | undefined {
     return this.environments.get(id);
+  }
+
+  public getMasked(id: string): Environment | undefined {
+    const env = this.environments.get(id);
+    return env ? this.maskEnvironment(env) : undefined;
   }
 
   public getActiveId(): string {
@@ -255,6 +405,10 @@ export class EnvironmentRegistry {
 
   public getActive(): Environment {
     return this.environments.get(this.activeId) || this.list()[0] || DEFAULT_ENVIRONMENTS_SEED[0];
+  }
+
+  public getActiveMasked(): Environment {
+    return this.maskEnvironment(this.getActive());
   }
 
   public setActiveId(id: string): Environment {
@@ -266,6 +420,10 @@ export class EnvironmentRegistry {
     return this.getActive();
   }
 
+  /**
+   * Returns a resolved variables map with secret values decrypted in-memory.
+   * Fails closed if a secret exists but the encryption key is unavailable or ciphertext is tampered.
+   */
   public getVariablesMap(envId?: string): Record<string, string> {
     const env = envId ? this.environments.get(envId) : this.getActive();
     if (!env) return {};
@@ -273,10 +431,65 @@ export class EnvironmentRegistry {
     const map: Record<string, string> = {};
     for (const v of env.variables) {
       if (v.enabled && v.key.trim()) {
-        map[v.key.trim()] = v.value;
+        if (v.isSecret && v.value) {
+          if (isEncryptedSecret(v.value)) {
+            map[v.key.trim()] = decryptSecret(v.value, this.encryptionKey);
+          } else {
+            // Unencrypted legacy secret in storage when key is missing: fail safely
+            if (!this.encryptionKey) {
+              throw new MissingEncryptionKeyError(
+                "ENV_ENCRYPTION_KEY is required to read secret variables."
+              );
+            }
+            map[v.key.trim()] = v.value;
+          }
+        } else {
+          map[v.key.trim()] = v.value;
+        }
       }
     }
     return map;
+  }
+
+  /**
+   * Returns a variables map safe for API responses where secret values are masked.
+   */
+  public getVariablesMapMasked(envId?: string): Record<string, string> {
+    const env = envId ? this.environments.get(envId) : this.getActive();
+    if (!env) return {};
+
+    const map: Record<string, string> = {};
+    for (const v of env.variables) {
+      if (v.enabled && v.key.trim()) {
+        map[v.key.trim()] = v.isSecret && v.value ? SECRET_MASK : v.value;
+      }
+    }
+    return map;
+  }
+
+  /**
+   * Collects all decrypted secret values across environments for server-side log/inspector scrubbing.
+   */
+  public getSecretValues(): string[] {
+    const secrets: string[] = [];
+    for (const env of this.environments.values()) {
+      for (const v of env.variables) {
+        if (v.isSecret && v.value) {
+          if (isEncryptedSecret(v.value)) {
+            if (this.encryptionKey) {
+              try {
+                secrets.push(decryptSecret(v.value, this.encryptionKey));
+              } catch {
+                // ignore tampered/unreadable secret during scrubbing
+              }
+            }
+          } else if (v.value !== SECRET_MASK) {
+            secrets.push(v.value);
+          }
+        }
+      }
+    }
+    return secrets;
   }
 
   public create(input: CreateEnvironmentInput): Environment {
@@ -315,7 +528,10 @@ export class EnvironmentRegistry {
       ...existing,
       name: input.name !== undefined ? input.name.trim() : existing.name,
       description: input.description !== undefined ? input.description.trim() : existing.description,
-      variables: input.variables !== undefined ? this.normalizeVariables(input.variables) : existing.variables,
+      variables:
+        input.variables !== undefined
+          ? this.normalizeVariables(input.variables, existing.variables)
+          : existing.variables,
       updatedAt: new Date().toISOString(),
     };
 
@@ -379,26 +595,41 @@ export class EnvironmentRegistry {
     const existingVar = env.variables.find((v) => v.key.toLowerCase() === trimmedKey.toLowerCase());
     const now = new Date().toISOString();
 
+    let storedValue = value;
+    if (isSecret) {
+      if (storedValue === SECRET_MASK && existingVar?.isSecret) {
+        storedValue = existingVar.value;
+      } else if (storedValue.length > 0 && !isEncryptedSecret(storedValue)) {
+        storedValue = encryptSecret(storedValue, this.encryptionKey);
+      }
+    }
+
     if (existingVar) {
-      existingVar.value = value;
+      existingVar.value = storedValue;
       existingVar.enabled = true;
       if (isSecret !== undefined) existingVar.isSecret = isSecret;
       env.updatedAt = now;
       this.saveToDisk();
-      return existingVar;
+      return {
+        ...existingVar,
+        value: existingVar.isSecret && existingVar.value ? SECRET_MASK : existingVar.value,
+      };
     }
 
     const newVar: EnvironmentVariable = {
       id: `var_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
       key: trimmedKey,
-      value,
+      value: storedValue,
       enabled: true,
       isSecret,
     };
     env.variables.push(newVar);
     env.updatedAt = now;
     this.saveToDisk();
-    return newVar;
+    return {
+      ...newVar,
+      value: newVar.isSecret && newVar.value ? SECRET_MASK : newVar.value,
+    };
   }
 
   public extractVariable(input: ExtractVariableInput): {
@@ -434,15 +665,17 @@ export class EnvironmentRegistry {
       ? JSON.stringify(extractedRaw)
       : String(extractedRaw);
 
-    const savedVar = this.setVariable(targetEnvId, varName, stringValue, input.isSecret ?? false);
+    const isSecret = input.isSecret ?? false;
+    const savedVar = this.setVariable(targetEnvId, varName, stringValue, isSecret);
+    const responseValue = isSecret && stringValue ? SECRET_MASK : stringValue;
 
     return {
       success: true,
       key: varName,
-      value: stringValue,
+      value: responseValue,
       path: input.jsonPath.trim(),
       environmentId: targetEnvId,
-      extractedValue: stringValue,
+      extractedValue: responseValue,
       variable: savedVar,
     };
   }

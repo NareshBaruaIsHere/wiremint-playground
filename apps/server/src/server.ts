@@ -1,4 +1,5 @@
 import { createServer, type IncomingMessage, type ServerResponse, type Server } from "node:http";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { createPlaygroundWiremint } from "./wiremint.js";
@@ -31,12 +32,20 @@ import {
   isHostAllowed,
   readJsonBody,
   sendErrorResponse,
+  signSessionToken,
+  verifySessionToken,
+  RateLimiter,
 } from "./security.js";
+import { SessionRegistry, isValidSessionId, type PlaygroundSession } from "./sessionRegistry.js";
+import { deriveEncryptionKey, redactSecretValues } from "./cipher.js";
 
 export * from "./security.js";
+export * from "./sessionRegistry.js";
+export * from "./cipher.js";
 
 export interface ServerApp {
   server: Server;
+  sessions: SessionRegistry;
   wiremint: WiremintInstance;
   customRoutes: CustomRouteRegistry;
   collections: CollectionRegistry;
@@ -49,11 +58,66 @@ export interface ServerAppOptions {
   customRoutesStoragePath?: string;
   collectionsStoragePath?: string;
   environmentsStoragePath?: string;
+  sessionsStorageDir?: string;
+  sessionTtlMs?: number;
+  cleanupIntervalMs?: number;
+  requireSession?: boolean;
+  sessionSecret?: string;
+  envEncryptionKey?: Buffer | string | null;
+  cookieSecure?: boolean;
+  sessionCreateRateLimit?: { maxRequests?: number; windowMs?: number };
+  trustProxy?: boolean;
   allowedOrigins?: string[];
   allowedHosts?: string[];
   requestTimeoutMs?: number;
   headersTimeoutMs?: number;
   keepAliveTimeoutMs?: number;
+}
+
+function extractCookieValue(cookieHeader: string | undefined, name: string): string | undefined {
+  if (!cookieHeader) return undefined;
+  const parts = cookieHeader.split(";");
+  for (const part of parts) {
+    const idx = part.indexOf("=");
+    if (idx === -1) continue;
+    if (part.slice(0, idx).trim() === name) {
+      try {
+        return decodeURIComponent(part.slice(idx + 1).trim());
+      } catch {
+        return undefined;
+      }
+    }
+  }
+  return undefined;
+}
+
+function getClientIp(req: IncomingMessage, trustProxy: boolean): string {
+  if (trustProxy) {
+    const xff = req.headers["x-forwarded-for"];
+    if (typeof xff === "string" && xff.trim()) {
+      return xff.split(",")[0].trim();
+    }
+  }
+  return req.socket.remoteAddress || "unknown";
+}
+
+function buildSessionCookie(
+  value: string,
+  options: { secure: boolean; maxAgeZero?: boolean }
+): string {
+  const parts = [
+    `wiremint_session=${encodeURIComponent(value)}`,
+    "HttpOnly",
+    "SameSite=Lax",
+    "Path=/",
+  ];
+  if (options.secure) {
+    parts.push("Secure");
+  }
+  if (options.maxAgeZero) {
+    parts.push("Max-Age=0");
+  }
+  return parts.join("; ");
 }
 
 function resolveDefaultDataDir(): string {
@@ -111,10 +175,129 @@ export function createPlaygroundServer(optionsOrRoutesPath?: string | ServerAppO
     ...envHosts,
   ];
 
-  const customRoutes = new CustomRouteRegistry(routesPath || undefined);
-  const collections = new CollectionRegistry(collectionsPath || undefined);
-  const environments = new EnvironmentRegistry(envsPath || undefined);
-  const wiremint = createPlaygroundWiremint(customRoutes, { allowedOrigins });
+  const resolvedSessionsDir =
+    options.sessionsStorageDir !== undefined
+      ? options.sessionsStorageDir
+      : options.customRoutesStoragePath !== undefined
+        ? options.customRoutesStoragePath
+          ? path.join(path.dirname(options.customRoutesStoragePath), "sessions")
+          : ""
+        : path.resolve(dataDir, "sessions");
+
+const WEAK_SECRET_PATTERNS = new Set([
+  "secret",
+  "changeme",
+  "password",
+  "default",
+  "wiremint",
+  "test",
+  "123456",
+]);
+
+function resolveServerSessionSecret(options: ServerAppOptions, isProduction: boolean): string {
+  const configured = options.sessionSecret ?? process.env.SESSION_SECRET;
+  if (isProduction) {
+    if (!configured || typeof configured !== "string" || configured.trim().length < 32) {
+      throw new Error(
+        "SESSION_SECRET must be explicitly configured with at least 32 characters in production."
+      );
+    }
+    const lower = configured.trim().toLowerCase();
+    if (WEAK_SECRET_PATTERNS.has(lower) || /^(.)\1+$/.test(configured.trim())) {
+      throw new Error("SESSION_SECRET is too weak for production use.");
+    }
+    return configured.trim();
+  }
+
+  if (configured && configured.trim().length > 0) {
+    return configured.trim();
+  }
+  return crypto.randomBytes(32).toString("hex");
+}
+
+function resolveServerEncryptionKey(
+  options: ServerAppOptions,
+  keyDir: string | null,
+  isProduction: boolean
+): Buffer | null {
+  if (options.envEncryptionKey === null) {
+    if (isProduction) {
+      throw new Error(
+        "ENV_ENCRYPTION_KEY must be explicitly configured with at least 32 characters in production."
+      );
+    }
+    return null;
+  }
+
+  if (Buffer.isBuffer(options.envEncryptionKey)) {
+    return options.envEncryptionKey;
+  }
+
+  const configured = options.envEncryptionKey ?? process.env.ENV_ENCRYPTION_KEY;
+  if (isProduction) {
+    if (!configured || typeof configured !== "string" || configured.trim().length < 32) {
+      throw new Error(
+        "ENV_ENCRYPTION_KEY must be explicitly configured with at least 32 characters in production."
+      );
+    }
+    return deriveEncryptionKey(configured);
+  }
+
+  if (configured && configured.trim().length > 0) {
+    return deriveEncryptionKey(configured);
+  }
+
+  // Local development convenience: persist a local keyfile outside git so restarts preserve secrets
+  if (keyDir) {
+    const keyFile = path.join(keyDir, ".wiremint-key");
+    try {
+      if (fs.existsSync(keyFile)) {
+        const raw = fs.readFileSync(keyFile, "utf8").trim();
+        if (raw.length >= 32) {
+          return deriveEncryptionKey(raw);
+        }
+      }
+      if (!fs.existsSync(keyDir)) {
+        fs.mkdirSync(keyDir, { recursive: true });
+      }
+      const generated = crypto.randomBytes(32).toString("hex");
+      fs.writeFileSync(keyFile, generated, { encoding: "utf8", mode: 0o600 });
+      return deriveEncryptionKey(generated);
+    } catch {
+      // Fall back to ephemeral process key if filesystem is read-only
+    }
+  }
+
+  return crypto.randomBytes(32);
+}
+
+  const isProduction = process.env.NODE_ENV === "production";
+  const envTtlMs = process.env.SESSION_TTL_MS ? Number(process.env.SESSION_TTL_MS) : undefined;
+  const requireSession = options.requireSession ?? process.env.REQUIRE_SESSION === "true";
+  const sessionSecret = resolveServerSessionSecret(options, isProduction);
+  const keyDir =
+    options.environmentsStoragePath !== undefined
+      ? options.environmentsStoragePath
+        ? path.dirname(options.environmentsStoragePath)
+        : null
+      : dataDir;
+  const envEncryptionKey = resolveServerEncryptionKey(options, keyDir, isProduction);
+  const trustProxy = options.trustProxy ?? process.env.TRUST_PROXY === "true";
+  const sessionRateLimiter = new RateLimiter(
+    options.sessionCreateRateLimit?.maxRequests ?? 20,
+    options.sessionCreateRateLimit?.windowMs ?? 60_000
+  );
+
+  const sessions = new SessionRegistry({
+    sessionsStorageDir: resolvedSessionsDir,
+    localRoutesPath: routesPath || undefined,
+    localCollectionsPath: collectionsPath || undefined,
+    localEnvironmentsPath: envsPath || undefined,
+    allowedOrigins,
+    sessionTtlMs: options.sessionTtlMs ?? (envTtlMs && envTtlMs > 0 ? envTtlMs : undefined),
+    cleanupIntervalMs: options.cleanupIntervalMs,
+    envEncryptionKey,
+  });
 
   const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
     // Host header validation (DNS rebinding / Host header injection protection)
@@ -140,14 +323,16 @@ export function createPlaygroundServer(optionsOrRoutesPath?: string | ServerAppO
         res.end(JSON.stringify({ error: "Forbidden", message: "Origin not allowed" }));
         return;
       }
-      // Explicit allowed origin reflection (no wildcard *)
+      // Explicit allowed origin reflection with credentials support (never wildcard *)
       res.setHeader("Access-Control-Allow-Origin", origin);
+      res.setHeader("Access-Control-Allow-Credentials", "true");
       res.setHeader("Vary", "Origin");
       res.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS");
       res.setHeader(
         "Access-Control-Allow-Headers",
-        "Content-Type,Authorization,x-wiremint-scenario,x-api-key"
+        "Content-Type,Authorization,x-wiremint-scenario,x-api-key,x-wiremint-session"
       );
+      res.setHeader("Access-Control-Expose-Headers", "x-wiremint-session");
       res.setHeader("Access-Control-Max-Age", "86400");
     }
 
@@ -167,6 +352,239 @@ export function createPlaygroundServer(optionsOrRoutesPath?: string | ServerAppO
     }
 
     const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+    const isSecureCookie =
+      options.cookieSecure ??
+      (process.env.NODE_ENV === "production" || req.headers["x-forwarded-proto"] === "https");
+
+    // ---------------------------------------------------------
+    // Session Lifecycle Endpoints (M07.2 / M07.3)
+    // ---------------------------------------------------------
+
+    // Create a new isolated session: POST /_server/sessions
+    if (
+      req.method === "POST" &&
+      (url.pathname === "/_server/sessions" || url.pathname === "/server/sessions")
+    ) {
+      const clientIp = getClientIp(req, trustProxy);
+      const rateCheck = sessionRateLimiter.check(clientIp);
+      if (!rateCheck.allowed) {
+        res.setHeader("Retry-After", String(rateCheck.retryAfterSeconds));
+        res.writeHead(429, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            error: "TooManyRequests",
+            message: "Session creation rate limit exceeded. Please try again later.",
+          })
+        );
+        return;
+      }
+
+      const created = sessions.createSession();
+      const signedToken = signSessionToken(created.id, sessionSecret);
+      res.setHeader("X-Wiremint-Session", created.id);
+      res.setHeader("Set-Cookie", buildSessionCookie(signedToken, { secure: isSecureCookie }));
+      res.writeHead(201, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify(
+          {
+            status: "created",
+            sessionId: created.id,
+            expiresAt: new Date(created.expiresAt).toISOString(),
+            ttlMs: sessions.sessionTtlMs,
+          },
+          null,
+          2
+        )
+      );
+      return;
+    }
+
+    // Health check without exposing sensitive session/environment data when unauthenticated in strict mode
+    const isHealthPath =
+      url.pathname === "/health" ||
+      url.pathname === "/_server/health" ||
+      url.pathname === "/server/health";
+
+    // Resolve & authenticate session via signed HttpOnly cookie
+    const cookieToken = extractCookieValue(req.headers.cookie, "wiremint_session");
+    const rawHeaderSessionId = req.headers["x-wiremint-session"];
+    const headerSessionId =
+      typeof rawHeaderSessionId === "string" && rawHeaderSessionId.trim()
+        ? rawHeaderSessionId.trim()
+        : undefined;
+
+    if (isHealthPath && requireSession && !cookieToken && !headerSessionId) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify(
+          {
+            status: "healthy",
+            service: "wiremint-playground-backend",
+            timestamp: new Date().toISOString(),
+            uptimeSeconds: Math.floor(process.uptime()),
+            requireSession: true,
+          },
+          null,
+          2
+        )
+      );
+      return;
+    }
+
+    let session: PlaygroundSession;
+
+    if (cookieToken !== undefined) {
+      const verifiedSessionId = verifySessionToken(cookieToken, sessionSecret);
+      if (!verifiedSessionId) {
+        res.setHeader(
+          "Set-Cookie",
+          buildSessionCookie("", { secure: isSecureCookie, maxAgeZero: true })
+        );
+        res.writeHead(401, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            error: "InvalidSessionToken",
+            message: "Session token is invalid or tampered.",
+          })
+        );
+        return;
+      }
+
+      if (headerSessionId && headerSessionId !== verifiedSessionId) {
+        res.writeHead(403, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            error: "SessionMismatch",
+            message: "Session header does not match authenticated session cookie.",
+          })
+        );
+        return;
+      }
+
+      const lookup = sessions.getSession(verifiedSessionId);
+      if (lookup.status === "invalid") {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            error: "InvalidSessionId",
+            message: "Malformed session identifier",
+          })
+        );
+        return;
+      }
+      if (lookup.status === "expired") {
+        res.setHeader(
+          "Set-Cookie",
+          buildSessionCookie("", { secure: isSecureCookie, maxAgeZero: true })
+        );
+        res.writeHead(401, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            error: "SessionExpired",
+            message: "Session has expired. Create a new session via POST /_server/sessions.",
+          })
+        );
+        return;
+      }
+      if (lookup.status === "not_found") {
+        res.setHeader(
+          "Set-Cookie",
+          buildSessionCookie("", { secure: isSecureCookie, maxAgeZero: true })
+        );
+        res.writeHead(401, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            error: "UnknownSession",
+            message: "Unknown or invalid session identifier.",
+          })
+        );
+        return;
+      }
+      session = lookup.session;
+    } else if (headerSessionId !== undefined) {
+      // Do not trust a bare client-provided session ID header without a signed session cookie
+      if (!isValidSessionId(headerSessionId)) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            error: "InvalidSessionId",
+            message: "Malformed session identifier",
+          })
+        );
+        return;
+      }
+      res.writeHead(401, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          error: "SessionAuthRequired",
+          message: "Signed session cookie is required; X-Wiremint-Session header alone is not accepted.",
+        })
+      );
+      return;
+    } else if (requireSession) {
+      res.writeHead(401, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          error: "SessionRequired",
+          message: "Authenticated session cookie required. Create one via POST /_server/sessions.",
+        })
+      );
+      return;
+    } else {
+      session = sessions.getOrCreateLocalSession();
+    }
+
+    // Get current session info: GET /_server/sessions/current
+    if (
+      req.method === "GET" &&
+      (url.pathname === "/_server/sessions/current" || url.pathname === "/server/sessions/current")
+    ) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify(
+          {
+            status: "ok",
+            sessionId: session.id,
+            isLocalDefault: session.isLocalDefault,
+            expiresAt: Number.isFinite(session.expiresAt)
+              ? new Date(session.expiresAt).toISOString()
+              : null,
+          },
+          null,
+          2
+        )
+      );
+      return;
+    }
+
+    // Destroy current explicit session: DELETE /_server/sessions/current
+    if (
+      req.method === "DELETE" &&
+      (url.pathname === "/_server/sessions/current" || url.pathname === "/server/sessions/current")
+    ) {
+      if (session.isLocalDefault) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            error: "CannotDestroyLocalSession",
+            message: "Cannot delete the local default session.",
+          })
+        );
+        return;
+      }
+      sessions.destroySession(session.id);
+      res.setHeader(
+        "Set-Cookie",
+        buildSessionCookie("", { secure: isSecureCookie, maxAgeZero: true })
+      );
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ status: "deleted", sessionId: session.id }));
+      return;
+    }
+
+    const { wiremint, customRoutes, collections, environments } = session;
+    sessions.enterRequest(session);
+    try {
 
     // Backend Control / System Health Endpoint
     if (url.pathname === "/health" || url.pathname === "/_server/health" || url.pathname === "/server/health") {
@@ -395,8 +813,8 @@ export function createPlaygroundServer(optionsOrRoutesPath?: string | ServerAppO
       req.method === "GET" &&
       (url.pathname === "/_server/environments" || url.pathname === "/server/environments")
     ) {
-      const list = environments.list();
-      const active = environments.getActive();
+      const list = environments.listMasked();
+      const active = environments.getActiveMasked();
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(
         JSON.stringify(
@@ -421,7 +839,7 @@ export function createPlaygroundServer(optionsOrRoutesPath?: string | ServerAppO
     ) {
       try {
         const body = (await readJsonBody(req)) as CreateEnvironmentInput;
-        const created = environments.create(body);
+        const created = environments.maskEnvironment(environments.create(body));
         res.writeHead(201, { "Content-Type": "application/json" });
         res.end(
           JSON.stringify(
@@ -445,9 +863,9 @@ export function createPlaygroundServer(optionsOrRoutesPath?: string | ServerAppO
       req.method === "GET" &&
       (url.pathname === "/_server/environments/active" || url.pathname === "/server/environments/active")
     ) {
-      const active = environments.getActive();
+      const active = environments.getActiveMasked();
       const activeId = environments.getActiveId();
-      const vars = environments.getVariablesMap(activeId);
+      const vars = environments.getVariablesMapMasked(activeId);
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(
         JSON.stringify(
@@ -479,8 +897,8 @@ export function createPlaygroundServer(optionsOrRoutesPath?: string | ServerAppO
           res.end(JSON.stringify({ error: "InvalidRequest", message: "Environment ID is required" }));
           return;
         }
-        const active = environments.setActiveId(rawId.trim());
-        const vars = environments.getVariablesMap(active.id);
+        const active = environments.maskEnvironment(environments.setActiveId(rawId.trim()));
+        const vars = environments.getVariablesMapMasked(active.id);
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(
           JSON.stringify(
@@ -642,7 +1060,7 @@ export function createPlaygroundServer(optionsOrRoutesPath?: string | ServerAppO
       // Duplicate environment: POST /_server/environments/:id/duplicate
       if (req.method === "POST" && action === "duplicate") {
         try {
-          const duplicated = environments.duplicate(envId);
+          const duplicated = environments.maskEnvironment(environments.duplicate(envId));
           res.writeHead(201, { "Content-Type": "application/json" });
           res.end(
             JSON.stringify(
@@ -665,7 +1083,7 @@ export function createPlaygroundServer(optionsOrRoutesPath?: string | ServerAppO
 
       // GET /_server/environments/:id
       if (req.method === "GET" && !action) {
-        const env = environments.get(envId);
+        const env = environments.getMasked(envId);
         if (!env) {
           res.writeHead(404, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ error: "NotFound", message: `Environment '${envId}' not found` }));
@@ -680,7 +1098,7 @@ export function createPlaygroundServer(optionsOrRoutesPath?: string | ServerAppO
       if (req.method === "PUT" && !action) {
         try {
           const body = (await readJsonBody(req)) as UpdateEnvironmentInput;
-          const updated = environments.update(envId, body);
+          const updated = environments.maskEnvironment(environments.update(envId, body));
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(
             JSON.stringify(
@@ -994,8 +1412,9 @@ export function createPlaygroundServer(optionsOrRoutesPath?: string | ServerAppO
           return;
         }
 
+        const scrubbedRecord = redactSecretValues(record, environments.getSecretValues());
         res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ status: "ok", request: record }, null, 2));
+        res.end(JSON.stringify({ status: "ok", request: scrubbedRecord }, null, 2));
         return;
       }
     }
@@ -1044,7 +1463,8 @@ export function createPlaygroundServer(optionsOrRoutesPath?: string | ServerAppO
         filter.search = searchParam.trim();
       }
 
-      const requests = wiremint.inspect().getRequests(filter);
+      const rawRequests = wiremint.inspect().getRequests(filter);
+      const requests = redactSecretValues(rawRequests, environments.getSecretValues());
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(
         JSON.stringify(
@@ -1162,6 +1582,9 @@ export function createPlaygroundServer(optionsOrRoutesPath?: string | ServerAppO
         message: `Endpoint ${url.pathname} is not recognized. Try /health, /_server/collections, /_server/environments, or /api/health.`,
       })
     );
+    } finally {
+      sessions.exitRequest(session);
+    }
   });
 
   server.requestTimeout = options.requestTimeoutMs ?? 60_000;
@@ -1170,10 +1593,19 @@ export function createPlaygroundServer(optionsOrRoutesPath?: string | ServerAppO
 
   return {
     server,
-    wiremint,
-    customRoutes,
-    collections,
-    environments,
+    sessions,
+    get wiremint() {
+      return sessions.getOrCreateLocalSession().wiremint;
+    },
+    get customRoutes() {
+      return sessions.getOrCreateLocalSession().customRoutes;
+    },
+    get collections() {
+      return sessions.getOrCreateLocalSession().collections;
+    },
+    get environments() {
+      return sessions.getOrCreateLocalSession().environments;
+    },
     start(port = 4000, host = "127.0.0.1") {
       return new Promise((resolve, reject) => {
         server.listen(port, host, () => {
@@ -1188,6 +1620,7 @@ export function createPlaygroundServer(optionsOrRoutesPath?: string | ServerAppO
       });
     },
     stop() {
+      sessions.dispose();
       return new Promise<void>((resolve, reject) => {
         server.close((err) => {
           if (err) reject(err);

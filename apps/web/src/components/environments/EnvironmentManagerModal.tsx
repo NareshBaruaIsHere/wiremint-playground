@@ -18,6 +18,7 @@ import type {
   CreateEnvironmentInput,
   UpdateEnvironmentInput,
 } from "../../types/playground.js";
+import { API_BASE_URL } from "../../config.js";
 
 interface EnvironmentManagerModalProps {
   isOpen: boolean;
@@ -795,7 +796,7 @@ export const EnvironmentManagerModal: React.FC<EnvironmentManagerModalProps> = (
                                       type={v.isSecret && !isRevealed ? "password" : "text"}
                                       value={v.value}
                                       onChange={(e) => handleVarChange(v.id, "value", e.target.value)}
-                                      placeholder="Value (e.g. http://127.0.0.1:4000)"
+                                      placeholder={`Value (e.g. ${API_BASE_URL})`}
                                       style={{
                                         width: "100%",
                                         padding: "4px 28px 4px 8px",

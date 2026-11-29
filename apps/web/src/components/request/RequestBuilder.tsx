@@ -4,6 +4,7 @@ import type { HttpMethod, RequestConfig, RequestTab } from "../../types/playgrou
 import { KeyValueEditor } from "./KeyValueEditor.js";
 import { BodyEditor } from "./BodyEditor.js";
 import { interpolateClientString } from "../../utils/interpolation.js";
+import { buildApiUrl } from "../../config.js";
 
 interface RequestBuilderProps {
   config: RequestConfig;
@@ -111,7 +112,7 @@ export const RequestBuilder: React.FC<RequestBuilderProps> = ({
                 onSend();
               }
             }}
-            placeholder="http://127.0.0.1:4000/api/health"
+            placeholder={buildApiUrl("/api/health")}
             style={{
               width: "100%",
               background: "var(--bg-input)",

@@ -1,6 +1,7 @@
 import React from "react";
 import { Server, Activity, Sliders, ExternalLink, Workflow, Globe, Settings2 } from "lucide-react";
 import type { Environment } from "../../types/playground";
+import { API_BASE_URL } from "../../config.js";
 
 interface TopbarProps {
   baseUrl: string;
@@ -94,7 +95,7 @@ export const Topbar: React.FC<TopbarProps> = ({
               width: 220,
               outline: "none",
             }}
-            placeholder="http://127.0.0.1:4000"
+            placeholder={API_BASE_URL}
             title="Backend Base Target URL"
           />
         </div>

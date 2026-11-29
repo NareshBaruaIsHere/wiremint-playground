@@ -1,5 +1,5 @@
 import fs from "node:fs";
-import path from "node:path";
+import { AtomicFileStore } from "./persistence.js";
 
 export type HttpMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS";
 
@@ -131,13 +131,15 @@ const DEFAULT_COLLECTION_SEED: Collection = {
 export class CollectionRegistry {
   private collections: Map<string, Collection> = new Map();
   private storageFilePath: string | null = null;
+  private store: AtomicFileStore;
 
   constructor(storageFilePath?: string) {
+    this.store = new AtomicFileStore(storageFilePath);
     if (storageFilePath) {
       this.storageFilePath = storageFilePath;
       this.loadFromDisk();
     } else {
-      this.collections.set(DEFAULT_COLLECTION_SEED.id, { ...DEFAULT_COLLECTION_SEED });
+      this.collections.set(DEFAULT_COLLECTION_SEED.id, structuredClone(DEFAULT_COLLECTION_SEED));
     }
   }
 
@@ -162,33 +164,27 @@ export class CollectionRegistry {
         }
       } else {
         // Seed initial collection if file doesn't exist
-        this.collections.set(DEFAULT_COLLECTION_SEED.id, { ...DEFAULT_COLLECTION_SEED });
-        this.saveToDisk();
+        this.collections.set(DEFAULT_COLLECTION_SEED.id, structuredClone(DEFAULT_COLLECTION_SEED));
+        this.store.writeSync(() => JSON.stringify(Array.from(this.collections.values()), null, 2));
       }
     } catch (err) {
       console.warn(`[CollectionRegistry] Could not load persisted collections from ${this.storageFilePath}:`, err);
       if (this.collections.size === 0) {
-        this.collections.set(DEFAULT_COLLECTION_SEED.id, { ...DEFAULT_COLLECTION_SEED });
+        this.collections.set(DEFAULT_COLLECTION_SEED.id, structuredClone(DEFAULT_COLLECTION_SEED));
       }
     }
   }
 
   private saveToDisk(): void {
-    if (!this.storageFilePath) return;
+    this.store.enqueueWrite(() => JSON.stringify(Array.from(this.collections.values()), null, 2));
+  }
 
-    try {
-      const dir = path.dirname(this.storageFilePath);
-      if (!fs.existsSync(dir)) {
-        fs.mkdirSync(dir, { recursive: true });
-      }
+  public flushWrites(): Promise<void> {
+    return this.store.flush();
+  }
 
-      const tempFile = `${this.storageFilePath}.tmp.${Date.now()}`;
-      const data = JSON.stringify(Array.from(this.collections.values()), null, 2);
-      fs.writeFileSync(tempFile, data, "utf8");
-      fs.renameSync(tempFile, this.storageFilePath);
-    } catch (err) {
-      console.error(`[CollectionRegistry] Failed to persist collections to ${this.storageFilePath}:`, err);
-    }
+  public closePersistence(): void {
+    this.store.markClosed();
   }
 
   public list(): Collection[] {

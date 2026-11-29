@@ -3,7 +3,20 @@ import http from "node:http";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createPlaygroundServer, type ServerApp } from "../src/server.js";
+import {
+  createPlaygroundServer,
+  isValidSessionId,
+  SECRET_MASK,
+  encryptSecret,
+  decryptSecret,
+  deriveEncryptionKey,
+  isEncryptedSecret,
+  CiphertextTamperedError,
+  MissingEncryptionKeyError,
+  type ServerApp,
+} from "../src/server.js";
+import { EnvironmentRegistry } from "../src/environments.js";
+import { AtomicFileStore } from "../src/persistence.js";
 import { createPlaygroundWiremint } from "../src/wiremint.js";
 import { createWiremintTestClient, expectStatus, expectJson } from "@nareshbarua/wiremint/testing";
 import { extractJsonValue, interpolateEnvironmentVariables } from "../src/environments.js";
@@ -34,6 +47,7 @@ describe("Wiremint Playground Backend Server (HTTP integration)", () => {
       customRoutesStoragePath: path.join(testTmpDir, "custom-routes.json"),
       collectionsStoragePath: path.join(testTmpDir, "collections.json"),
       environmentsStoragePath: path.join(testTmpDir, "environments.json"),
+      sessionCreateRateLimit: { maxRequests: 100, windowMs: 60_000 },
     });
     // Port 0 picks an available random OS port for conflict-free test execution
     const info = await app.start(0, "127.0.0.1");
@@ -967,12 +981,12 @@ describe("Wiremint Playground Backend Server (HTTP integration)", () => {
       });
       expect(res1.status).toBe(200);
       const data1 = await res1.json();
-      expect(data1.extractedValue).toBe("jwt-chaining-token-xyz789");
+      expect(data1.extractedValue).toBe(SECRET_MASK);
       expect(data1.variable.key).toBe("sessionToken");
-      expect(data1.variable.value).toBe("jwt-chaining-token-xyz789");
+      expect(data1.variable.value).toBe(SECRET_MASK);
       expect(data1.variable.isSecret).toBe(true);
 
-      // Extract array indexed value
+      // Extract array indexed value (non-secret)
       const res2 = await fetch(`${baseUrl}/_server/environments/extract-variable`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -986,11 +1000,19 @@ describe("Wiremint Playground Backend Server (HTTP integration)", () => {
       const data2 = await res2.json();
       expect(data2.extractedValue).toBe("usr_42");
 
-      // Verify active environment now contains both variables
+      // Verify active environment masks secret in variablesMap while server-side interpolation resolves it
       const activeRes = await fetch(`${baseUrl}/_server/environments/active`);
       const activeData = await activeRes.json();
-      expect(activeData.variablesMap.sessionToken).toBe("jwt-chaining-token-xyz789");
+      expect(activeData.variablesMap.sessionToken).toBe(SECRET_MASK);
       expect(activeData.variablesMap.primaryUserId).toBe("usr_42");
+
+      const interpRes = await fetch(`${baseUrl}/_server/environments/interpolate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: "Bearer {{sessionToken}} user={{primaryUserId}}" }),
+      });
+      const interpData = await interpRes.json();
+      expect(interpData.resolved).toBe("Bearer jwt-chaining-token-xyz789 user=usr_42");
     });
 
     it("duplicates an environment", async () => {
@@ -1343,6 +1365,952 @@ describe("Wiremint Playground Backend Server (HTTP integration)", () => {
       expect(app.server.requestTimeout).toBe(60000);
       expect(app.server.headersTimeout).toBe(65000);
       expect(app.server.keepAliveTimeout).toBe(5000);
+    });
+  });
+
+  describe("M07.2: Multi-Session Architecture & Isolation", () => {
+    async function openSession(targetUrl = baseUrl): Promise<{ sessionId: string; cookie: string; rawSetCookie: string }> {
+      const res = await fetch(`${targetUrl}/_server/sessions`, { method: "POST" });
+      expect(res.status).toBe(201);
+      const rawSetCookie = res.headers.get("set-cookie") || "";
+      const cookie = rawSetCookie.split(";")[0];
+      const data = await res.json();
+      return { sessionId: data.sessionId, cookie, rawSetCookie };
+    }
+
+    it("creates two sessions with distinct CSPRNG IDs and completely separate instances", async () => {
+      const sA = await openSession();
+      const sB = await openSession();
+
+      expect(isValidSessionId(sA.sessionId)).toBe(true);
+      expect(isValidSessionId(sB.sessionId)).toBe(true);
+      expect(sA.sessionId).not.toBe(sB.sessionId);
+
+      const lookupA = app.sessions.getSession(sA.sessionId);
+      const lookupB = app.sessions.getSession(sB.sessionId);
+      expect(lookupA.status).toBe("ok");
+      expect(lookupB.status).toBe("ok");
+
+      if (lookupA.status === "ok" && lookupB.status === "ok") {
+        expect(lookupA.session.wiremint).not.toBe(lookupB.session.wiremint);
+        expect(lookupA.session.customRoutes).not.toBe(lookupB.session.customRoutes);
+        expect(lookupA.session.collections).not.toBe(lookupB.session.collections);
+        expect(lookupA.session.environments).not.toBe(lookupB.session.environments);
+        expect(lookupA.session.storageDir).not.toBe(lookupB.session.storageDir);
+      }
+    });
+
+    it("isolates collections between sessions", async () => {
+      const sA = await openSession();
+      const sB = await openSession();
+
+      const createRes = await fetch(`${baseUrl}/_server/collections`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", cookie: sA.cookie },
+        body: JSON.stringify({ name: "Session A Private Collection" }),
+      });
+      expect(createRes.status).toBe(201);
+
+      const listA = await (await fetch(`${baseUrl}/_server/collections`, {
+        headers: { cookie: sA.cookie },
+      })).json();
+      const listB = await (await fetch(`${baseUrl}/_server/collections`, {
+        headers: { cookie: sB.cookie },
+      })).json();
+
+      expect(listA.collections.some((c: any) => c.name === "Session A Private Collection")).toBe(true);
+      expect(listB.collections.some((c: any) => c.name === "Session A Private Collection")).toBe(false);
+    });
+
+    it("isolates custom routes between sessions", async () => {
+      const sA = await openSession();
+      const sB = await openSession();
+
+      const routeRes = await fetch(`${baseUrl}/_server/routes`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", cookie: sA.cookie },
+        body: JSON.stringify({
+          name: "Session A Only",
+          method: "GET",
+          path: "/session-a-only",
+          statusCode: 200,
+          body: { owner: "session-a" },
+        }),
+      });
+      expect(routeRes.status).toBe(201);
+
+      // Session A hits custom route -> 200
+      const hitA = await fetch(`${baseUrl}/api/session-a-only`, {
+        headers: { cookie: sA.cookie },
+      });
+      expect(hitA.status).toBe(200);
+      expect((await hitA.json()).owner).toBe("session-a");
+
+      // Session B hits same path -> 404 (not registered in Session B)
+      const hitB = await fetch(`${baseUrl}/api/session-a-only`, {
+        headers: { cookie: sB.cookie },
+      });
+      expect(hitB.status).toBe(404);
+    });
+
+    it("isolates environments between sessions", async () => {
+      const sA = await openSession();
+      const sB = await openSession();
+
+      const envRes = await fetch(`${baseUrl}/_server/environments`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", cookie: sA.cookie },
+        body: JSON.stringify({
+          name: "Session A Env",
+          variables: [{ id: "v1", key: "secretKey", value: "alpha-123", enabled: true }],
+        }),
+      });
+      expect(envRes.status).toBe(201);
+
+      const envsA = await (await fetch(`${baseUrl}/_server/environments`, {
+        headers: { cookie: sA.cookie },
+      })).json();
+      const envsB = await (await fetch(`${baseUrl}/_server/environments`, {
+        headers: { cookie: sB.cookie },
+      })).json();
+
+      expect(envsA.environments.some((e: any) => e.name === "Session A Env")).toBe(true);
+      expect(envsB.environments.some((e: any) => e.name === "Session A Env")).toBe(false);
+    });
+
+    it("isolates simulation state, scenarios, and request inspector between sessions", async () => {
+      const sA = await openSession();
+      const sB = await openSession();
+
+      // Session A enables 100% 503 failure simulation
+      const simRes = await fetch(`${baseUrl}/_server/simulation`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", cookie: sA.cookie },
+        body: JSON.stringify({
+          enabled: true,
+          failure: { rate: 1.0, statusCode: 503, body: { error: "Session A Fault" } },
+        }),
+      });
+      expect(simRes.status).toBe(200);
+
+      const resA = await fetch(`${baseUrl}/api/health`, {
+        headers: { cookie: sA.cookie },
+      });
+      expect(resA.status).toBe(503);
+
+      // Session B remains unaffected and returns 200 OK
+      const resB = await fetch(`${baseUrl}/api/health`, {
+        headers: { cookie: sB.cookie },
+      });
+      expect(resB.status).toBe(200);
+
+      // Inspector isolation: Session A has recorded requests; Session B only sees its own
+      const inspA = await (await fetch(`${baseUrl}/_server/requests`, {
+        headers: { cookie: sA.cookie },
+      })).json();
+      const inspB = await (await fetch(`${baseUrl}/_server/requests`, {
+        headers: { cookie: sB.cookie },
+      })).json();
+      expect(inspA.requests.length).toBe(1);
+      expect(inspB.requests.length).toBe(1);
+      expect(inspA.requests[0].statusCode).toBe(503);
+      expect(inspB.requests[0].statusCode).toBe(200);
+    });
+
+    it("rejects unknown session IDs with HTTP 401 and never falls back to local data", async () => {
+      // Even when signed with a different/unknown session ID or unsigned header
+      const res = await fetch(`${baseUrl}/_server/collections`, {
+        headers: { "x-wiremint-session": "sess_unknown_0123456789abcdef" },
+      });
+      expect(res.status).toBe(401);
+      const data = await res.json();
+      expect(data.error).toBe("SessionAuthRequired");
+    });
+
+    it("rejects expired sessions with HTTP 401 and cleans up storage without recreating old data", async () => {
+      const shortTtlTmp = fs.mkdtempSync(path.join(os.tmpdir(), "wiremint-ttl-"));
+      const shortApp = createPlaygroundServer({
+        customRoutesStoragePath: path.join(shortTtlTmp, "custom-routes.json"),
+        collectionsStoragePath: path.join(shortTtlTmp, "collections.json"),
+        environmentsStoragePath: path.join(shortTtlTmp, "environments.json"),
+        sessionsStorageDir: path.join(shortTtlTmp, "sessions"),
+        sessionTtlMs: 40,
+        cleanupIntervalMs: 5000,
+      });
+      const info = await shortApp.start(0, "127.0.0.1");
+      const shortUrl = `http://${info.host}:${info.port}`;
+
+      try {
+        const created = await openSession(shortUrl);
+        const sessionDir = path.join(shortTtlTmp, "sessions", created.sessionId);
+        expect(fs.existsSync(sessionDir)).toBe(true);
+
+        // Wait past TTL
+        await new Promise((r) => setTimeout(r, 80));
+
+        const expiredRes = await fetch(`${shortUrl}/_server/collections`, {
+          headers: { cookie: created.cookie },
+        });
+        expect(expiredRes.status).toBe(401);
+        const expiredData = await expiredRes.json();
+        expect(expiredData.error).toBe("SessionExpired");
+        expect(fs.existsSync(sessionDir)).toBe(false);
+      } finally {
+        await shortApp.stop();
+        fs.rmSync(shortTtlTmp, { recursive: true, force: true });
+      }
+    });
+
+    it("prevents state leakage under concurrent requests across two sessions", async () => {
+      const sA = await openSession();
+      const sB = await openSession();
+
+      await Promise.all([
+        fetch(`${baseUrl}/_server/routes`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", cookie: sA.cookie },
+          body: JSON.stringify({ name: "Conc A", method: "GET", path: "/conc", body: { who: "A" } }),
+        }),
+        fetch(`${baseUrl}/_server/routes`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", cookie: sB.cookie },
+          body: JSON.stringify({ name: "Conc B", method: "GET", path: "/conc", body: { who: "B" } }),
+        }),
+      ]);
+
+      const results = await Promise.all([
+        fetch(`${baseUrl}/api/conc`, { headers: { cookie: sA.cookie } }).then((r) => r.json()),
+        fetch(`${baseUrl}/api/conc`, { headers: { cookie: sB.cookie } }).then((r) => r.json()),
+        fetch(`${baseUrl}/api/conc`, { headers: { cookie: sA.cookie } }).then((r) => r.json()),
+        fetch(`${baseUrl}/api/conc`, { headers: { cookie: sB.cookie } }).then((r) => r.json()),
+      ]);
+
+      expect(results[0].who).toBe("A");
+      expect(results[1].who).toBe("B");
+      expect(results[2].who).toBe("A");
+      expect(results[3].who).toBe("B");
+    });
+
+    it("rejects session IDs attempting path traversal with HTTP 400 InvalidSessionId", async () => {
+      const maliciousIds = [
+        "../../data/environments.json",
+        "sess_../../etc/passwd",
+        "sess_validlength_../escape",
+        "sess_slash/attack_123456",
+      ];
+
+      for (const badId of maliciousIds) {
+        expect(isValidSessionId(badId)).toBe(false);
+        const res = await fetch(`${baseUrl}/_server/collections`, {
+          headers: { "x-wiremint-session": badId },
+        });
+        expect(res.status).toBe(400);
+        const data = await res.json();
+        expect(data.error).toBe("InvalidSessionId");
+      }
+    });
+  });
+
+  describe("M07.3: Session Authentication & Control Plane Protection", () => {
+    it("sets HttpOnly, SameSite=Lax, and Secure (in HTTPS/prod) on session cookie and reuses valid cookie", async () => {
+      const prodTmp = fs.mkdtempSync(path.join(os.tmpdir(), "wiremint-m073-"));
+      const prodApp = createPlaygroundServer({
+        customRoutesStoragePath: path.join(prodTmp, "custom-routes.json"),
+        collectionsStoragePath: path.join(prodTmp, "collections.json"),
+        environmentsStoragePath: path.join(prodTmp, "environments.json"),
+        sessionsStorageDir: path.join(prodTmp, "sessions"),
+        requireSession: true,
+        cookieSecure: true,
+        sessionSecret: "test-hmac-secret-key-32-bytes-long",
+      });
+      const info = await prodApp.start(0, "127.0.0.1");
+      const prodUrl = `http://${info.host}:${info.port}`;
+
+      try {
+        const createRes = await fetch(`${prodUrl}/_server/sessions`, { method: "POST" });
+        expect(createRes.status).toBe(201);
+        const setCookie = createRes.headers.get("set-cookie") || "";
+        expect(setCookie).toContain("wiremint_session=");
+        expect(setCookie).toContain("HttpOnly");
+        expect(setCookie).toContain("SameSite=Lax");
+        expect(setCookie).toContain("Secure");
+
+        const cookiePair = setCookie.split(";")[0];
+        const created = await createRes.json();
+
+        // Reuse valid cookie on GET /_server/sessions/current
+        const reuseRes = await fetch(`${prodUrl}/_server/sessions/current`, {
+          headers: { cookie: cookiePair },
+        });
+        expect(reuseRes.status).toBe(200);
+        const reuseData = await reuseRes.json();
+        expect(reuseData.sessionId).toBe(created.sessionId);
+        expect(reuseData.isLocalDefault).toBe(false);
+      } finally {
+        await prodApp.stop();
+        fs.rmSync(prodTmp, { recursive: true, force: true });
+      }
+    });
+
+    it("enforces REQUIRE_SESSION=true: rejects missing sessions on /_server/* and /api/* while keeping /health safe", async () => {
+      const strictTmp = fs.mkdtempSync(path.join(os.tmpdir(), "wiremint-strict-"));
+      const strictApp = createPlaygroundServer({
+        customRoutesStoragePath: path.join(strictTmp, "custom-routes.json"),
+        collectionsStoragePath: path.join(strictTmp, "collections.json"),
+        environmentsStoragePath: path.join(strictTmp, "environments.json"),
+        sessionsStorageDir: path.join(strictTmp, "sessions"),
+        requireSession: true,
+        sessionSecret: "strict-secret-key",
+      });
+      const info = await strictApp.start(0, "127.0.0.1");
+      const strictUrl = `http://${info.host}:${info.port}`;
+
+      try {
+        // /health succeeds without exposing sensitive counts/environments
+        const healthRes = await fetch(`${strictUrl}/health`);
+        expect(healthRes.status).toBe(200);
+        const healthData = await healthRes.json();
+        expect(healthData.status).toBe("healthy");
+        expect(healthData.requireSession).toBe(true);
+        expect(healthData.activeEnvironment).toBeUndefined();
+        expect(healthData.collectionsCount).toBeUndefined();
+
+        // Protected control-plane and mock routes reject missing session
+        for (const pathItem of ["/_server/collections", "/_server/environments", "/_server/routes", "/_server/simulation", "/api/health"]) {
+          const res = await fetch(`${strictUrl}${pathItem}`);
+          expect(res.status).toBe(401);
+          const data = await res.json();
+          expect(data.error).toBe("SessionRequired");
+        }
+      } finally {
+        await strictApp.stop();
+        fs.rmSync(strictTmp, { recursive: true, force: true });
+      }
+    });
+
+    it("rejects forged/tampered session cookies and bare X-Wiremint-Session headers", async () => {
+      const createRes = await fetch(`${baseUrl}/_server/sessions`, { method: "POST" });
+      const created = await createRes.json();
+      const validCookie = (createRes.headers.get("set-cookie") || "").split(";")[0];
+
+      // 1. Bare unsigned X-Wiremint-Session header without cookie -> rejected (401)
+      const headerOnlyRes = await fetch(`${baseUrl}/_server/collections`, {
+        headers: { "x-wiremint-session": created.sessionId },
+      });
+      expect(headerOnlyRes.status).toBe(401);
+      expect((await headerOnlyRes.json()).error).toBe("SessionAuthRequired");
+
+      // 2. Forged signature in cookie -> rejected (401 InvalidSessionToken)
+      const forgedCookie = `wiremint_session=${encodeURIComponent(`${created.sessionId}.forged_signature_value`)}`;
+      const forgedRes = await fetch(`${baseUrl}/_server/collections`, {
+        headers: { cookie: forgedCookie },
+      });
+      expect(forgedRes.status).toBe(401);
+      expect((await forgedRes.json()).error).toBe("InvalidSessionToken");
+
+      // 3. Valid cookie paired with mismatched X-Wiremint-Session header -> rejected (403 SessionMismatch)
+      const sOther = await (await fetch(`${baseUrl}/_server/sessions`, { method: "POST" })).json();
+      const mismatchRes = await fetch(`${baseUrl}/_server/collections`, {
+        headers: {
+          cookie: validCookie,
+          "x-wiremint-session": sOther.sessionId,
+        },
+      });
+      expect(mismatchRes.status).toBe(403);
+      expect((await mismatchRes.json()).error).toBe("SessionMismatch");
+    });
+
+    it("enforces CORS with Access-Control-Allow-Credentials: true for explicit origins only (never wildcard)", async () => {
+      const allowedRes = await fetch(`${baseUrl}/_server/sessions`, {
+        method: "OPTIONS",
+        headers: { origin: "http://localhost:5173" },
+      });
+      expect(allowedRes.status).toBe(204);
+      expect(allowedRes.headers.get("access-control-allow-origin")).toBe("http://localhost:5173");
+      expect(allowedRes.headers.get("access-control-allow-credentials")).toBe("true");
+      expect(allowedRes.headers.get("access-control-allow-origin")).not.toBe("*");
+
+      const blockedRes = await fetch(`${baseUrl}/_server/sessions`, {
+        method: "POST",
+        headers: { origin: "https://untrusted-site.example" },
+      });
+      expect(blockedRes.status).toBe(403);
+    });
+
+    it("rate limits excessive session creation requests with HTTP 429 TooManyRequests", async () => {
+      const rlTmp = fs.mkdtempSync(path.join(os.tmpdir(), "wiremint-rl-"));
+      const rlApp = createPlaygroundServer({
+        customRoutesStoragePath: path.join(rlTmp, "custom-routes.json"),
+        collectionsStoragePath: path.join(rlTmp, "collections.json"),
+        environmentsStoragePath: path.join(rlTmp, "environments.json"),
+        sessionsStorageDir: path.join(rlTmp, "sessions"),
+        sessionCreateRateLimit: { maxRequests: 3, windowMs: 60_000 },
+      });
+      const info = await rlApp.start(0, "127.0.0.1");
+      const rlUrl = `http://${info.host}:${info.port}`;
+
+      try {
+        for (let i = 0; i < 3; i++) {
+          const okRes = await fetch(`${rlUrl}/_server/sessions`, { method: "POST" });
+          expect(okRes.status).toBe(201);
+        }
+
+        const limitedRes = await fetch(`${rlUrl}/_server/sessions`, { method: "POST" });
+        expect(limitedRes.status).toBe(429);
+        expect(limitedRes.headers.get("retry-after")).toBeDefined();
+        expect((await limitedRes.json()).error).toBe("TooManyRequests");
+      } finally {
+        await rlApp.stop();
+        fs.rmSync(rlTmp, { recursive: true, force: true });
+      }
+    });
+
+    it("preserves local development compatibility without session cookies when REQUIRE_SESSION is false", async () => {
+      const res = await fetch(`${baseUrl}/_server/sessions/current`);
+      expect(res.status).toBe(200);
+      const data = await res.json();
+      expect(data.sessionId).toBe("local");
+      expect(data.isLocalDefault).toBe(true);
+    });
+  });
+
+  describe("M07.4: Secret Encryption, Masking & Production Session Secret", () => {
+    const testEncKey = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    it("encrypts and decrypts secrets using AES-256-GCM and rejects tampered ciphertext", () => {
+      const key = deriveEncryptionKey(testEncKey);
+      const plaintext = "sk_test_super_secret_token_987654";
+      const ciphertext = encryptSecret(plaintext, key);
+
+      expect(isEncryptedSecret(ciphertext)).toBe(true);
+      expect(ciphertext).not.toContain(plaintext);
+      expect(decryptSecret(ciphertext, key)).toBe(plaintext);
+
+      // Tamper with ciphertext payload
+      const parts = ciphertext.split(":");
+      const lastChar = parts[4].slice(-1) === "a" ? "b" : "a";
+      const tampered = `${parts[0]}:${parts[1]}:${parts[2]}:${parts[3]}:${parts[4].slice(0, -1)}${lastChar}`;
+      expect(() => decryptSecret(tampered, key)).toThrow(CiphertextTamperedError);
+    });
+
+    it("persists secrets encrypted on disk without plaintext and masks all API responses", async () => {
+      const secretValue = "stripe_live_key_very_secret_4242";
+      const createRes = await fetch(`${baseUrl}/_server/environments`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "Encrypted Prod Env",
+          variables: [
+            { key: "publicUrl", value: "https://api.example.com", enabled: true, isSecret: false },
+            { key: "apiToken", value: secretValue, enabled: true, isSecret: true },
+          ],
+        }),
+      });
+      expect(createRes.status).toBe(201);
+      const createdData = await createRes.json();
+      const envId = createdData.environment.id;
+
+      // Create response must mask secret and never expose ciphertext or plaintext
+      const createdTokenVar = createdData.environment.variables.find((v: any) => v.key === "apiToken");
+      expect(createdTokenVar.value).toBe(SECRET_MASK);
+      expect(JSON.stringify(createdData)).not.toContain(secretValue);
+      expect(JSON.stringify(createdData)).not.toContain("enc:v1:");
+
+      // GET list and GET by id must mask secret
+      const listData = await (await fetch(`${baseUrl}/_server/environments`)).json();
+      expect(JSON.stringify(listData)).not.toContain(secretValue);
+      expect(JSON.stringify(listData)).not.toContain("enc:v1:");
+
+      const getData = await (await fetch(`${baseUrl}/_server/environments/${envId}`)).json();
+      const fetchedVar = getData.environment.variables.find((v: any) => v.key === "apiToken");
+      expect(fetchedVar.value).toBe(SECRET_MASK);
+
+      // Disk file must contain enc:v1: ciphertext and NO plaintext secret
+      const envFileRaw = fs.readFileSync(path.join(testTmpDir, "environments.json"), "utf8");
+      expect(envFileRaw).toContain("enc:v1:");
+      expect(envFileRaw).not.toContain(secretValue);
+    });
+
+    it("preserves existing secret when updated with mask placeholder and updates when new value is provided", async () => {
+      const initialSecret = "initial_secret_value_abc";
+      const createRes = await fetch(`${baseUrl}/_server/environments`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "Secret Update Env",
+          variables: [{ key: "dbPass", value: initialSecret, enabled: true, isSecret: true }],
+        }),
+      });
+      const env = (await createRes.json()).environment;
+      const varId = env.variables[0].id;
+
+      // Update environment sending SECRET_MASK back -> must preserve initialSecret
+      const keepRes = await fetch(`${baseUrl}/_server/environments/${env.id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "Secret Update Env Renamed",
+          variables: [{ id: varId, key: "dbPass", value: SECRET_MASK, enabled: true, isSecret: true }],
+        }),
+      });
+      expect(keepRes.status).toBe(200);
+      expect((await keepRes.json()).environment.variables[0].value).toBe(SECRET_MASK);
+
+      const interp1 = await (
+        await fetch(`${baseUrl}/_server/environments/interpolate`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ environmentId: env.id, text: "pass={{dbPass}}" }),
+        })
+      ).json();
+      expect(interp1.resolved).toBe(`pass=${initialSecret}`);
+
+      // Now update with a new plaintext secret -> must re-encrypt and still mask API response
+      const rotatedSecret = "rotated_secret_value_xyz";
+      const rotateRes = await fetch(`${baseUrl}/_server/environments/${env.id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          variables: [{ id: varId, key: "dbPass", value: rotatedSecret, enabled: true, isSecret: true }],
+        }),
+      });
+      expect(rotateRes.status).toBe(200);
+      expect((await rotateRes.json()).environment.variables[0].value).toBe(SECRET_MASK);
+
+      const interp2 = await (
+        await fetch(`${baseUrl}/_server/environments/interpolate`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ environmentId: env.id, text: "pass={{dbPass}}" }),
+        })
+      ).json();
+      expect(interp2.resolved).toBe(`pass=${rotatedSecret}`);
+    });
+
+    it("fails safely when encryption key is unavailable rather than returning or storing plaintext", async () => {
+      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "wiremint-nokey-"));
+      try {
+        const envPath = path.join(tmp, "environments.json");
+        const regWithKey = new EnvironmentRegistry(envPath, testEncKey);
+        regWithKey.create({
+          name: "Keyed Env",
+          variables: [{ id: "v1", key: "token", value: "top_secret_value", enabled: true, isSecret: true }],
+        });
+        await regWithKey.flushWrites();
+
+        // Re-open without encryption key -> must mask and fail closed on getVariablesMap
+        const regNoKey = new EnvironmentRegistry(envPath, null);
+        const masked = regNoKey.listMasked().find((e) => e.name === "Keyed Env");
+        expect(masked?.variables[0].value).toBe(SECRET_MASK);
+        expect(() => regNoKey.getVariablesMap(masked!.id)).toThrow(MissingEncryptionKeyError);
+
+        // Creating a secret without encryption key must fail closed
+        expect(() =>
+          regNoKey.create({
+            name: "NoKey Create",
+            variables: [{ id: "v2", key: "apiKey", value: "plain_secret", enabled: true, isSecret: true }],
+          })
+        ).toThrow(MissingEncryptionKeyError);
+      } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+      }
+    });
+
+    it("safely migrates legacy plaintext secrets with backup and is idempotent", () => {
+      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "wiremint-migrate-"));
+      try {
+        const envPath = path.join(tmp, "environments.json");
+        const legacyPlaintext = "legacy_plaintext_secret_999";
+        fs.writeFileSync(
+          envPath,
+          JSON.stringify(
+            {
+              activeId: "env_legacy",
+              environments: [
+                {
+                  id: "env_legacy",
+                  name: "Legacy",
+                  variables: [
+                    { id: "v1", key: "publicVar", value: "hello", enabled: true, isSecret: false },
+                    { id: "v2", key: "legacySecret", value: legacyPlaintext, enabled: true, isSecret: true },
+                  ],
+                  createdAt: new Date().toISOString(),
+                  updatedAt: new Date().toISOString(),
+                },
+              ],
+            },
+            null,
+            2
+          ),
+          "utf8"
+        );
+
+        const reg = new EnvironmentRegistry(envPath, testEncKey);
+        // Backup must exist and migrated file must contain ciphertext, not plaintext
+        expect(fs.existsSync(`${envPath}.bak`)).toBe(true);
+        const migratedDisk = fs.readFileSync(envPath, "utf8");
+        expect(migratedDisk).toContain("enc:v1:");
+        expect(migratedDisk).not.toContain(legacyPlaintext);
+
+        // Idempotency: second migration call performs 0 migrations
+        const secondRun = reg.migratePlaintextSecrets();
+        expect(secondRun.migratedCount).toBe(0);
+
+        // Decryption resolves original secret accurately
+        expect(reg.getVariablesMap("env_legacy").legacySecret).toBe(legacyPlaintext);
+        expect(reg.getMasked("env_legacy")?.variables[1].value).toBe(SECRET_MASK);
+      } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+      }
+    });
+
+    it("prevents secret leakage through Request Inspector output", async () => {
+      const activeSecret = "inspector_secret_leak_check_777";
+      await fetch(`${baseUrl}/_server/environments/extract-variable`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          targetVariable: "leakCheckSecret",
+          jsonPath: "secret",
+          responseBody: { secret: activeSecret },
+          isSecret: true,
+        }),
+      });
+
+      // Trigger a mock request carrying that secret in query + body
+      await fetch(`${baseUrl}/api/users?token=${encodeURIComponent(activeSecret)}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "Tester", secretNote: activeSecret }),
+      });
+
+      const inspRes = await fetch(`${baseUrl}/_server/requests?limit=10`);
+      expect(inspRes.status).toBe(200);
+      const inspText = await inspRes.text();
+      expect(inspText).not.toContain(activeSecret);
+      expect(inspText).toContain("[REDACTED]");
+    });
+
+    it("requires explicit strong SESSION_SECRET and ENV_ENCRYPTION_KEY in production (NODE_ENV=production)", () => {
+      const prevNodeEnv = process.env.NODE_ENV;
+      const prevSessSecret = process.env.SESSION_SECRET;
+      const prevEncKey = process.env.ENV_ENCRYPTION_KEY;
+
+      try {
+        process.env.NODE_ENV = "production";
+        delete process.env.SESSION_SECRET;
+        delete process.env.ENV_ENCRYPTION_KEY;
+
+        expect(() => createPlaygroundServer({ customRoutesStoragePath: "" })).toThrow(
+          "SESSION_SECRET must be explicitly configured"
+        );
+
+        process.env.SESSION_SECRET = "weak";
+        expect(() => createPlaygroundServer({ customRoutesStoragePath: "" })).toThrow(
+          "SESSION_SECRET must be explicitly configured"
+        );
+
+        process.env.SESSION_SECRET = "a".repeat(40);
+        expect(() => createPlaygroundServer({ customRoutesStoragePath: "" })).toThrow(
+          "SESSION_SECRET is too weak"
+        );
+
+        process.env.SESSION_SECRET = "prod_session_secret_0123456789abcdef_strong";
+        expect(() => createPlaygroundServer({ customRoutesStoragePath: "" })).toThrow(
+          "ENV_ENCRYPTION_KEY must be explicitly configured"
+        );
+      } finally {
+        if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+        else process.env.NODE_ENV = prevNodeEnv;
+
+        if (prevSessSecret === undefined) delete process.env.SESSION_SECRET;
+        else process.env.SESSION_SECRET = prevSessSecret;
+
+        if (prevEncKey === undefined) delete process.env.ENV_ENCRYPTION_KEY;
+        else process.env.ENV_ENCRYPTION_KEY = prevEncKey;
+      }
+    });
+  });
+
+  describe("M07.5: Concurrency, Security Regression & Final Hardening", () => {
+    it("serializes concurrent collection writes without lost updates or corrupted JSON", async () => {
+      const sRes = await fetch(`${baseUrl}/_server/sessions`, { method: "POST" });
+      const cookie = (sRes.headers.get("set-cookie") || "").split(";")[0];
+      const { sessionId } = await sRes.json();
+
+      await Promise.all(
+        Array.from({ length: 15 }, (_, idx) =>
+          fetch(`${baseUrl}/_server/collections`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", cookie },
+            body: JSON.stringify({ name: `Concurrent Col ${idx}` }),
+          })
+        )
+      );
+
+      const lookup = app.sessions.getSession(sessionId);
+      expect(lookup.status).toBe("ok");
+      if (lookup.status === "ok") {
+        await lookup.session.collections.flushWrites();
+        const diskPath = path.join(lookup.session.storageDir!, "collections.json");
+        const diskData = JSON.parse(fs.readFileSync(diskPath, "utf8"));
+        // 1 starter kit + 15 created
+        expect(diskData.length).toBe(16);
+      }
+    });
+
+    it("serializes concurrent custom-route updates without lost updates", async () => {
+      const sRes = await fetch(`${baseUrl}/_server/sessions`, { method: "POST" });
+      const cookie = (sRes.headers.get("set-cookie") || "").split(";")[0];
+      const { sessionId } = await sRes.json();
+
+      const createdRoutes = await Promise.all(
+        Array.from({ length: 10 }, (_, idx) =>
+          fetch(`${baseUrl}/_server/routes`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", cookie },
+            body: JSON.stringify({
+              name: `Route ${idx}`,
+              method: "GET",
+              path: `/concurrent-r-${idx}`,
+              body: { idx },
+            }),
+          }).then((r) => r.json())
+        )
+      );
+
+      await Promise.all(
+        createdRoutes.map((cr, idx) =>
+          fetch(`${baseUrl}/_server/routes/${cr.route.id}`, {
+            method: "PUT",
+            headers: { "Content-Type": "application/json", cookie },
+            body: JSON.stringify({ statusCode: 200 + (idx % 3) }),
+          })
+        )
+      );
+
+      const lookup = app.sessions.getSession(sessionId);
+      expect(lookup.status).toBe("ok");
+      if (lookup.status === "ok") {
+        await lookup.session.customRoutes.flushWrites();
+        const diskPath = path.join(lookup.session.storageDir!, "custom-routes.json");
+        const diskData = JSON.parse(fs.readFileSync(diskPath, "utf8"));
+        expect(diskData.length).toBe(10);
+      }
+    });
+
+    it("serializes concurrent environment updates with encrypted secrets intact", async () => {
+      const sRes = await fetch(`${baseUrl}/_server/sessions`, { method: "POST" });
+      const cookie = (sRes.headers.get("set-cookie") || "").split(";")[0];
+      const { sessionId } = await sRes.json();
+
+      await Promise.all(
+        Array.from({ length: 8 }, (_, idx) =>
+          fetch(`${baseUrl}/_server/environments`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", cookie },
+            body: JSON.stringify({
+              name: `Conc Env ${idx}`,
+              variables: [{ key: `sec_${idx}`, value: `val_secret_${idx}`, enabled: true, isSecret: true }],
+            }),
+          })
+        )
+      );
+
+      const lookup = app.sessions.getSession(sessionId);
+      expect(lookup.status).toBe("ok");
+      if (lookup.status === "ok") {
+        await lookup.session.environments.flushWrites();
+        const diskPath = path.join(lookup.session.storageDir!, "environments.json");
+        const raw = fs.readFileSync(diskPath, "utf8");
+        const parsed = JSON.parse(raw);
+        expect(parsed.environments.length).toBe(11); // 3 default + 8 created
+        expect(raw).not.toContain("val_secret_");
+        expect(raw).toContain("enc:v1:");
+      }
+    });
+
+    it("handles concurrent session creation and deletion safely without leaking directories", async () => {
+      const created = await Promise.all(
+        Array.from({ length: 10 }, () =>
+          fetch(`${baseUrl}/_server/sessions`, { method: "POST" }).then(async (r) => ({
+            cookie: (r.headers.get("set-cookie") || "").split(";")[0],
+            sessionId: (await r.json()).sessionId as string,
+          }))
+        )
+      );
+
+      // Delete the first 5 concurrently while mutating the remaining 5
+      await Promise.all([
+        ...created.slice(0, 5).map((s) =>
+          fetch(`${baseUrl}/_server/sessions/current`, {
+            method: "DELETE",
+            headers: { cookie: s.cookie },
+          })
+        ),
+        ...created.slice(5).map((s, idx) =>
+          fetch(`${baseUrl}/_server/collections`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", cookie: s.cookie },
+            body: JSON.stringify({ name: `Surviving ${idx}` }),
+          })
+        ),
+      ]);
+
+      for (const deleted of created.slice(0, 5)) {
+        const res = await fetch(`${baseUrl}/_server/collections`, {
+          headers: { cookie: deleted.cookie },
+        });
+        expect(res.status).toBe(401);
+      }
+
+      for (const active of created.slice(5)) {
+        const res = await fetch(`${baseUrl}/_server/collections`, {
+          headers: { cookie: active.cookie },
+        });
+        expect(res.status).toBe(200);
+      }
+    });
+
+    it("prevents session expiration cleanup from racing with an active in-flight request", async () => {
+      const raceTmp = fs.mkdtempSync(path.join(os.tmpdir(), "wiremint-race-"));
+      const raceApp = createPlaygroundServer({
+        customRoutesStoragePath: path.join(raceTmp, "custom-routes.json"),
+        collectionsStoragePath: path.join(raceTmp, "collections.json"),
+        environmentsStoragePath: path.join(raceTmp, "environments.json"),
+        sessionsStorageDir: path.join(raceTmp, "sessions"),
+        sessionTtlMs: 60,
+        cleanupIntervalMs: 10_000,
+      });
+      const info = await raceApp.start(0, "127.0.0.1");
+      const raceUrl = `http://${info.host}:${info.port}`;
+
+      try {
+        const sRes = await fetch(`${raceUrl}/_server/sessions`, { method: "POST" });
+        const cookie = (sRes.headers.get("set-cookie") || "").split(";")[0];
+        const { sessionId } = await sRes.json();
+
+        // Register a 150ms delayed route
+        await fetch(`${raceUrl}/_server/routes`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", cookie },
+          body: JSON.stringify({
+            name: "Delayed Race Route",
+            method: "GET",
+            path: "/slow-race",
+            delayMs: 150,
+            body: { ok: true },
+          }),
+        });
+
+        // Start in-flight request
+        const inflightPromise = fetch(`${raceUrl}/api/slow-race`, { headers: { cookie } });
+
+        // Wait past TTL (90ms) while request is still in-flight, and trigger cleanup sweep
+        await new Promise((r) => setTimeout(r, 90));
+        const swept = raceApp.sessions.cleanupExpiredSessions();
+        expect(swept).toBe(0); // Must NOT sweep active in-flight session
+
+        // New request after TTL must be rejected as expired
+        const newReqAfterTtl = await fetch(`${raceUrl}/_server/collections`, { headers: { cookie } });
+        expect(newReqAfterTtl.status).toBe(401);
+        expect((await newReqAfterTtl.json()).error).toBe("SessionExpired");
+
+        // Original in-flight request completes cleanly with 200 OK
+        const inflightRes = await inflightPromise;
+        expect(inflightRes.status).toBe(200);
+        expect((await inflightRes.json()).ok).toBe(true);
+
+        // Once in-flight completes, session is cleaned up
+        await new Promise((r) => setTimeout(r, 20));
+        expect(fs.existsSync(path.join(raceTmp, "sessions", sessionId))).toBe(false);
+      } finally {
+        await raceApp.stop();
+        fs.rmSync(raceTmp, { recursive: true, force: true });
+      }
+    });
+
+    it("recovers cleanly after a simulated write failure without corrupting existing persisted data", async () => {
+      const failTmp = fs.mkdtempSync(path.join(os.tmpdir(), "wiremint-writefail-"));
+      try {
+        const targetPath = path.join(failTmp, "state.json");
+        const store = new AtomicFileStore(targetPath);
+
+        // Initial valid state
+        await store.enqueueWrite(() => JSON.stringify({ version: 1 }));
+        expect(JSON.parse(fs.readFileSync(targetPath, "utf8"))).toEqual({ version: 1 });
+
+        // Simulate write failure by passing a serializer that throws
+        await store.enqueueWrite(() => {
+          throw new Error("Simulated disk write failure");
+        });
+        expect(store.getLastError()?.message).toContain("Simulated disk write failure");
+
+        // Existing valid file must remain completely intact, with no leftover temp files
+        expect(JSON.parse(fs.readFileSync(targetPath, "utf8"))).toEqual({ version: 1 });
+        const files = fs.readdirSync(failTmp);
+        expect(files.filter((f) => f.includes(".tmp."))).toHaveLength(0);
+
+        // Subsequent write recovers and succeeds
+        await store.enqueueWrite(() => JSON.stringify({ version: 2 }));
+        expect(JSON.parse(fs.readFileSync(targetPath, "utf8"))).toEqual({ version: 2 });
+        expect(store.getLastError()).toBeNull();
+      } finally {
+        fs.rmSync(failTmp, { recursive: true, force: true });
+      }
+    });
+
+    it("maintains strict isolation across 5 concurrent sessions under interleaved stress traffic", async () => {
+      const sessionCookies = await Promise.all(
+        Array.from({ length: 5 }, async () => {
+          const r = await fetch(`${baseUrl}/_server/sessions`, { method: "POST" });
+          return (r.headers.get("set-cookie") || "").split(";")[0];
+        })
+      );
+
+      // Each session configures its own custom route, collection, and simulation/scenario
+      await Promise.all(
+        sessionCookies.map(async (cookie, i) => {
+          await fetch(`${baseUrl}/_server/routes`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", cookie },
+            body: JSON.stringify({
+              name: `Stress Route ${i}`,
+              method: "GET",
+              path: "/whoami",
+              body: { sessionIndex: i },
+            }),
+          });
+          await fetch(`${baseUrl}/_server/collections`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", cookie },
+            body: JSON.stringify({ name: `Stress Col ${i}` }),
+          });
+        })
+      );
+
+      // Fire 25 interleaved requests across all 5 sessions
+      const checks = await Promise.all(
+        Array.from({ length: 25 }, async (_, n) => {
+          const idx = n % 5;
+          const cookie = sessionCookies[idx];
+          const [routeRes, colRes] = await Promise.all([
+            fetch(`${baseUrl}/api/whoami`, { headers: { cookie } }).then((r) => r.json()),
+            fetch(`${baseUrl}/_server/collections`, { headers: { cookie } }).then((r) => r.json()),
+          ]);
+          return { idx, whoami: routeRes.sessionIndex, colNames: colRes.collections.map((c: any) => c.name) };
+        })
+      );
+
+      for (const c of checks) {
+        expect(c.whoami).toBe(c.idx);
+        expect(c.colNames).toContain(`Stress Col ${c.idx}`);
+        for (let other = 0; other < 5; other++) {
+          if (other !== c.idx) {
+            expect(c.colNames).not.toContain(`Stress Col ${other}`);
+          }
+        }
+      }
     });
   });
 });

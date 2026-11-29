@@ -68,12 +68,13 @@ export function createPlaygroundWiremint(
     const origin = ctx.headers["origin"] as string | undefined;
     if (origin && isOriginAllowed(origin, allowedOrigins)) {
       ctx.setHeader("Access-Control-Allow-Origin", origin);
+      ctx.setHeader("Access-Control-Allow-Credentials", "true");
       ctx.setHeader("Vary", "Origin");
     }
     ctx.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS");
     ctx.setHeader(
       "Access-Control-Allow-Headers",
-      "Content-Type,Authorization,x-wiremint-scenario,x-api-key"
+      "Content-Type,Authorization,x-wiremint-scenario,x-api-key,x-wiremint-session"
     );
 
     if (ctx.method === "OPTIONS") {

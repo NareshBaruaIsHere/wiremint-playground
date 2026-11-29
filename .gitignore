@@ -14,7 +14,11 @@ dist/
 # Local runtime persistence and temp files (auto-seeded at runtime)
 data/*.json
 data/*.tmp.*
+data/*.bak
+data/sessions/
 .wiremint/
+.wiremint-key
+**/.wiremint-key
 
 # Logs and test coverage
 *.log

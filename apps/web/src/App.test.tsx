@@ -1,7 +1,8 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { App } from "./App.js";
+import { ensureHostedSession, sessionFetch, isLocalBackendUrl } from "./utils/sessionClient.js";
 
 // @ts-expect-error - React act environment flag
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
@@ -772,5 +773,88 @@ describe("Wiremint Playground — M03 Real Network Simulation Integration", () =
 
     // Modal should close on success
     expect(container.textContent).not.toContain("Extract Value to Variable");
+  });
+});
+
+describe("M07.3: Hosted Session Client", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("distinguishes localhost backends from remote hosted backends", () => {
+    expect(isLocalBackendUrl("http://127.0.0.1:4000")).toBe(true);
+    expect(isLocalBackendUrl("http://localhost:4000")).toBe(true);
+    expect(isLocalBackendUrl("https://api.wiremint.dev")).toBe(false);
+  });
+
+  it("reuses an existing valid session cookie and deduplicates concurrent initialization", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      expect(init?.credentials).toBe("include");
+      const url = String(input);
+      if (url.endsWith("/_server/sessions/current")) {
+        return new Response(
+          JSON.stringify({ status: "ok", sessionId: "sess_existing_1234567890abcdef", isLocalDefault: false }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    const [a, b, c] = await Promise.all([
+      ensureHostedSession("https://api.wiremint.dev"),
+      ensureHostedSession("https://api.wiremint.dev"),
+      ensureHostedSession("https://api.wiremint.dev"),
+    ]);
+
+    expect(a).toBe("sess_existing_1234567890abcdef");
+    expect(b).toBe("sess_existing_1234567890abcdef");
+    expect(c).toBe("sess_existing_1234567890abcdef");
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("recovers from an expired session by creating a fresh session once and retrying", async () => {
+    let collectionsCalls = 0;
+    let createCalls = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      expect(init?.credentials).toBe("include");
+      const url = String(input);
+      if (url.endsWith("/_server/collections")) {
+        collectionsCalls++;
+        if (collectionsCalls === 1) {
+          return new Response(JSON.stringify({ error: "SessionExpired" }), { status: 401 });
+        }
+        return new Response(JSON.stringify({ status: "ok", collections: [] }), { status: 200 });
+      }
+      if (url.endsWith("/_server/sessions")) {
+        createCalls++;
+        return new Response(JSON.stringify({ sessionId: "sess_fresh_1234567890abcdef" }), { status: 201 });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    const res = await sessionFetch("https://api.wiremint.dev", "https://api.wiremint.dev/_server/collections");
+    expect(res.status).toBe(200);
+    expect(createCalls).toBe(1);
+    expect(collectionsCalls).toBe(2);
+  });
+
+  it("throws a descriptive error when hosted session creation fails", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/_server/sessions/current")) {
+        return new Response(JSON.stringify({ error: "SessionRequired" }), { status: 401 });
+      }
+      if (url.endsWith("/_server/sessions")) {
+        return new Response(JSON.stringify({ error: "TooManyRequests", message: "Rate limit exceeded" }), {
+          status: 429,
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    await expect(ensureHostedSession("https://api.wiremint.dev")).rejects.toThrow(
+      "Failed to initialize hosted session (HTTP 429): Rate limit exceeded"
+    );
   });
 });

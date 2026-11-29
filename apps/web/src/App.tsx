@@ -35,6 +35,8 @@ import { SaveRequestModal } from "./components/collections/SaveRequestModal.js";
 import { EnvironmentManagerModal } from "./components/environments/EnvironmentManagerModal.js";
 import { ExtractVariableModal } from "./components/environments/ExtractVariableModal.js";
 import { interpolateClientString } from "./utils/interpolation.js";
+import { API_BASE_URL, buildApiUrl } from "./config.js";
+import { ensureHostedSession, isLocalBackendUrl, sessionFetch } from "./utils/sessionClient.js";
 
 const VERIFIED_ENDPOINTS: EndpointItem[] = [
   {
@@ -80,16 +82,17 @@ const VERIFIED_ENDPOINTS: EndpointItem[] = [
 ];
 
 export function App() {
-  const [baseUrl, setBaseUrl] = useState("http://127.0.0.1:4000");
+  const [baseUrl, setBaseUrl] = useState(API_BASE_URL);
   const [activeSection, setActiveSection] = useState<SidebarSection>("endpoints");
   const [selectedEndpointId, setSelectedEndpointId] = useState<string | null>("ep_mock_health");
   const [isSimulatorOpen, setIsSimulatorOpen] = useState(true);
   const [isBackendHealthy, setIsBackendHealthy] = useState<boolean | null>(null);
+  const [sessionError, setSessionError] = useState<string | null>(null);
 
   // Request Builder State
   const [requestConfig, setRequestConfig] = useState<RequestConfig>({
     method: "GET",
-    url: "http://127.0.0.1:4000/api/health",
+    url: buildApiUrl("/api/health"),
     params: [],
     headers: [
       { id: "h_accept", key: "Accept", value: "application/json", enabled: true },
@@ -173,7 +176,7 @@ export function App() {
     setIsCollectionsLoading(true);
     try {
       const normalized = targetBaseUrl.replace(/\/$/, "");
-      const res = await fetch(`${normalized}/_server/collections`);
+      const res = await sessionFetch(normalized, `${normalized}/_server/collections`);
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data.collections)) {
@@ -190,7 +193,7 @@ export function App() {
   const fetchEnvironments = useCallback(async (targetBaseUrl: string) => {
     try {
       const normalized = targetBaseUrl.replace(/\/$/, "");
-      const res = await fetch(`${normalized}/_server/environments`);
+      const res = await sessionFetch(normalized, `${normalized}/_server/environments`);
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data.environments)) {
@@ -208,7 +211,7 @@ export function App() {
   const fetchScenarios = useCallback(async (targetBaseUrl: string) => {
     try {
       const normalized = targetBaseUrl.replace(/\/$/, "");
-      const res = await fetch(`${normalized}/_server/scenarios`);
+      const res = await sessionFetch(normalized, `${normalized}/_server/scenarios`);
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data.scenarios)) {
@@ -227,7 +230,7 @@ export function App() {
     setIsRoutesLoading(true);
     try {
       const normalized = targetBaseUrl.replace(/\/$/, "");
-      const res = await fetch(`${normalized}/_server/routes`);
+      const res = await sessionFetch(normalized, `${normalized}/_server/routes`);
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data.routes)) {
@@ -247,8 +250,8 @@ export function App() {
     try {
       const normalized = targetBaseUrl.replace(/\/$/, "");
       const [recordsRes, statsRes] = await Promise.all([
-        fetch(`${normalized}/_server/requests?limit=100`),
-        fetch(`${normalized}/_server/requests/stats`),
+        sessionFetch(normalized, `${normalized}/_server/requests?limit=100`),
+        sessionFetch(normalized, `${normalized}/_server/requests/stats`),
       ]);
 
       if (recordsRes.ok) {
@@ -275,13 +278,36 @@ export function App() {
     async (targetBaseUrl: string) => {
       try {
         const normalized = targetBaseUrl.replace(/\/$/, "");
-        const res = await fetch(`${normalized}/health`, { method: "GET" });
+        const res = await fetch(`${normalized}/health`, {
+          method: "GET",
+          credentials: "include",
+        });
         setIsBackendHealthy(res.ok);
 
         if (res.ok) {
+          let healthRequiresSession = false;
+          try {
+            const healthJson = await res.json();
+            healthRequiresSession = Boolean(healthJson?.requireSession);
+          } catch {}
+
+          // Initialize hosted session once if remote backend or REQUIRE_SESSION is enabled
+          if (!isLocalBackendUrl(normalized) || healthRequiresSession) {
+            try {
+              setSessionError(null);
+              await ensureHostedSession(normalized);
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : "Failed to initialize session";
+              setSessionError(msg);
+              return;
+            }
+          } else {
+            setSessionError(null);
+          }
+
           // Sync simulation state
           try {
-            const simRes = await fetch(`${normalized}/_server/simulation`);
+            const simRes = await sessionFetch(normalized, `${normalized}/_server/simulation`);
             if (simRes.ok) {
               const simData = await simRes.json();
               if (simData.uiState) {
@@ -346,7 +372,7 @@ export function App() {
 
   const handleCreateRoute = async (input: CreateCustomRouteInput) => {
     const normalized = baseUrl.replace(/\/$/, "");
-    const res = await fetch(`${normalized}/_server/routes`, {
+    const res = await sessionFetch(normalized, `${normalized}/_server/routes`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(input),
@@ -362,7 +388,7 @@ export function App() {
 
   const handleUpdateRoute = async (id: string, input: UpdateCustomRouteInput) => {
     const normalized = baseUrl.replace(/\/$/, "");
-    const res = await fetch(`${normalized}/_server/routes/${id}`, {
+    const res = await sessionFetch(normalized, `${normalized}/_server/routes/${id}`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(input),
@@ -378,7 +404,7 @@ export function App() {
 
   const handleDeleteRoute = async (id: string) => {
     const normalized = baseUrl.replace(/\/$/, "");
-    const res = await fetch(`${normalized}/_server/routes/${id}`, {
+    const res = await sessionFetch(normalized, `${normalized}/_server/routes/${id}`, {
       method: "DELETE",
     });
 
@@ -392,7 +418,7 @@ export function App() {
 
   const handleToggleRoute = async (id: string, enabled: boolean) => {
     const normalized = baseUrl.replace(/\/$/, "");
-    const res = await fetch(`${normalized}/_server/routes/${id}`, {
+    const res = await sessionFetch(normalized, `${normalized}/_server/routes/${id}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ enabled }),
@@ -440,7 +466,7 @@ export function App() {
     const normalized = baseUrl.replace(/\/$/, "");
 
     try {
-      const res = await fetch(`${normalized}/_server/scenarios/active`, {
+      const res = await sessionFetch(normalized, `${normalized}/_server/scenarios/active`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ scenarioId }),
@@ -473,7 +499,7 @@ export function App() {
     const normalized = baseUrl.replace(/\/$/, "");
 
     try {
-      const res = await fetch(`${normalized}/_server/scenarios/reset`, {
+      const res = await sessionFetch(normalized, `${normalized}/_server/scenarios/reset`, {
         method: "POST",
       });
 
@@ -512,7 +538,7 @@ export function App() {
     setIsInspectorLoading(true);
     const normalized = baseUrl.replace(/\/$/, "");
     try {
-      const res = await fetch(`${normalized}/_server/requests`, {
+      const res = await sessionFetch(normalized, `${normalized}/_server/requests`, {
         method: "DELETE",
       });
       if (res.ok) {
@@ -572,7 +598,7 @@ export function App() {
     };
 
     try {
-      const res = await fetch(`${normalized}/_server/simulation`, {
+      const res = await sessionFetch(normalized, `${normalized}/_server/simulation`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
@@ -611,7 +637,7 @@ export function App() {
 
     const normalized = baseUrl.replace(/\/$/, "");
     try {
-      const res = await fetch(`${normalized}/_server/simulation/reset`, {
+      const res = await sessionFetch(normalized, `${normalized}/_server/simulation/reset`, {
         method: "POST",
       });
       const data = await res.json();
@@ -650,7 +676,7 @@ export function App() {
 
   const handleCreateCollection = async (input: CreateCollectionInput) => {
     const normalized = baseUrl.replace(/\/$/, "");
-    const res = await fetch(`${normalized}/_server/collections`, {
+    const res = await sessionFetch(normalized, `${normalized}/_server/collections`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(input),
@@ -664,7 +690,7 @@ export function App() {
 
   const handleUpdateCollection = async (id: string, name: string, description?: string) => {
     const normalized = baseUrl.replace(/\/$/, "");
-    const res = await fetch(`${normalized}/_server/collections/${id}`, {
+    const res = await sessionFetch(normalized, `${normalized}/_server/collections/${id}`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ name, description }),
@@ -678,7 +704,7 @@ export function App() {
 
   const handleDeleteCollection = async (id: string) => {
     const normalized = baseUrl.replace(/\/$/, "");
-    const res = await fetch(`${normalized}/_server/collections/${id}`, {
+    const res = await sessionFetch(normalized, `${normalized}/_server/collections/${id}`, {
       method: "DELETE",
     });
     if (!res.ok) {
@@ -690,7 +716,7 @@ export function App() {
 
   const handleSaveRequestToCollection = async (collectionId: string, reqInput: SaveRequestInput) => {
     const normalized = baseUrl.replace(/\/$/, "");
-    const res = await fetch(`${normalized}/_server/collections/${collectionId}/requests`, {
+    const res = await sessionFetch(normalized, `${normalized}/_server/collections/${collectionId}/requests`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(reqInput),
@@ -704,7 +730,7 @@ export function App() {
 
   const handleCreateCollectionAndSave = async (newColName: string, reqInput: SaveRequestInput) => {
     const normalized = baseUrl.replace(/\/$/, "");
-    const createRes = await fetch(`${normalized}/_server/collections`, {
+    const createRes = await sessionFetch(normalized, `${normalized}/_server/collections`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ name: newColName }),
@@ -719,9 +745,13 @@ export function App() {
 
   const handleDuplicateSavedRequest = async (collectionId: string, requestId: string) => {
     const normalized = baseUrl.replace(/\/$/, "");
-    const res = await fetch(`${normalized}/_server/collections/${collectionId}/requests/${requestId}/duplicate`, {
-      method: "POST",
-    });
+    const res = await sessionFetch(
+      normalized,
+      `${normalized}/_server/collections/${collectionId}/requests/${requestId}/duplicate`,
+      {
+        method: "POST",
+      }
+    );
     if (!res.ok) {
       const data = await res.json();
       throw new Error(data.message || data.error || "Failed to duplicate request");
@@ -731,9 +761,13 @@ export function App() {
 
   const handleDeleteSavedRequest = async (collectionId: string, requestId: string) => {
     const normalized = baseUrl.replace(/\/$/, "");
-    const res = await fetch(`${normalized}/_server/collections/${collectionId}/requests/${requestId}`, {
-      method: "DELETE",
-    });
+    const res = await sessionFetch(
+      normalized,
+      `${normalized}/_server/collections/${collectionId}/requests/${requestId}`,
+      {
+        method: "DELETE",
+      }
+    );
     if (!res.ok) {
       const data = await res.json();
       throw new Error(data.message || data.error || "Failed to delete request");
@@ -760,7 +794,7 @@ export function App() {
 
   const handleSetActiveEnvironment = async (envId: string) => {
     const normalized = baseUrl.replace(/\/$/, "");
-    const res = await fetch(`${normalized}/_server/environments/active`, {
+    const res = await sessionFetch(normalized, `${normalized}/_server/environments/active`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ id: envId }),
@@ -775,7 +809,7 @@ export function App() {
 
   const handleCreateEnvironment = async (input: CreateEnvironmentInput): Promise<Environment> => {
     const normalized = baseUrl.replace(/\/$/, "");
-    const res = await fetch(`${normalized}/_server/environments`, {
+    const res = await sessionFetch(normalized, `${normalized}/_server/environments`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(input),
@@ -791,7 +825,7 @@ export function App() {
 
   const handleUpdateEnvironment = async (id: string, input: UpdateEnvironmentInput) => {
     const normalized = baseUrl.replace(/\/$/, "");
-    const res = await fetch(`${normalized}/_server/environments/${id}`, {
+    const res = await sessionFetch(normalized, `${normalized}/_server/environments/${id}`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(input),
@@ -805,7 +839,7 @@ export function App() {
 
   const handleDeleteEnvironment = async (id: string) => {
     const normalized = baseUrl.replace(/\/$/, "");
-    const res = await fetch(`${normalized}/_server/environments/${id}`, {
+    const res = await sessionFetch(normalized, `${normalized}/_server/environments/${id}`, {
       method: "DELETE",
     });
     if (!res.ok) {
@@ -817,7 +851,7 @@ export function App() {
 
   const handleDuplicateEnvironment = async (id: string) => {
     const normalized = baseUrl.replace(/\/$/, "");
-    const res = await fetch(`${normalized}/_server/environments/${id}/duplicate`, {
+    const res = await sessionFetch(normalized, `${normalized}/_server/environments/${id}/duplicate`, {
       method: "POST",
     });
     if (!res.ok) {
@@ -829,7 +863,7 @@ export function App() {
 
   const handleExtractVariable = async (input: ExtractVariableInput) => {
     const normalized = baseUrl.replace(/\/$/, "");
-    const res = await fetch(`${normalized}/_server/environments/extract-variable`, {
+    const res = await sessionFetch(normalized, `${normalized}/_server/environments/extract-variable`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(input),
@@ -868,8 +902,67 @@ export function App() {
     setIsLoading(true);
     const start = performance.now();
 
-    // Variable interpolation against active environment
-    const resolvedUrlString = interpolateClientString(requestConfig.url, activeEnvironmentVariables).resolved;
+    const normalizedBase = baseUrl.trim().replace(/\/+$/, "");
+    const enabledParams = requestConfig.params.filter((p) => p.enabled && p.key.trim());
+    const enabledHeaders = requestConfig.headers.filter((h) => h.enabled && h.key.trim());
+    const hasBody = Boolean(
+      requestConfig.body.trim() &&
+        requestConfig.method !== "GET" &&
+        requestConfig.method !== "OPTIONS"
+    );
+
+    // Check if any referenced variable is a masked secret ("••••••••"); if so, interpolate server-side
+    const referencedVars = new Set<string>([
+      ...interpolateClientString(requestConfig.url, activeEnvironmentVariables).appliedVariables,
+      ...enabledParams.flatMap((p) => interpolateClientString(p.value, activeEnvironmentVariables).appliedVariables),
+      ...enabledHeaders.flatMap((h) => interpolateClientString(h.value, activeEnvironmentVariables).appliedVariables),
+      ...(hasBody ? interpolateClientString(requestConfig.body, activeEnvironmentVariables).appliedVariables : []),
+    ]);
+    const usesMaskedSecret = Array.from(referencedVars).some(
+      (k) => activeEnvironmentVariables[k] === "••••••••"
+    );
+
+    let resolvedUrlString = interpolateClientString(requestConfig.url, activeEnvironmentVariables).resolved;
+    let resolvedParamsList = enabledParams.map((p) => ({
+      key: interpolateClientString(p.key.trim(), activeEnvironmentVariables).resolved,
+      value: interpolateClientString(p.value, activeEnvironmentVariables).resolved,
+    }));
+    let resolvedHeadersList = enabledHeaders.map((h) => ({
+      key: interpolateClientString(h.key.trim(), activeEnvironmentVariables).resolved,
+      value: interpolateClientString(h.value, activeEnvironmentVariables).resolved,
+    }));
+    let resolvedBody = hasBody
+      ? interpolateClientString(requestConfig.body, activeEnvironmentVariables).resolved
+      : undefined;
+
+    if (usesMaskedSecret) {
+      try {
+        const interpRes = await sessionFetch(
+          normalizedBase,
+          `${normalizedBase}/_server/environments/interpolate`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              environmentId: activeEnvironmentId,
+              url: requestConfig.url,
+              params: enabledParams.map((p) => ({ key: p.key.trim(), value: p.value })),
+              headers: enabledHeaders.map((h) => ({ key: h.key.trim(), value: h.value })),
+              body: hasBody ? requestConfig.body : undefined,
+            }),
+          }
+        );
+        if (interpRes.ok) {
+          const interpData = await interpRes.json();
+          if (typeof interpData.url === "string") resolvedUrlString = interpData.url;
+          if (Array.isArray(interpData.params)) resolvedParamsList = interpData.params;
+          if (Array.isArray(interpData.headers)) resolvedHeadersList = interpData.headers;
+          if (hasBody && typeof interpData.body === "string") resolvedBody = interpData.body;
+        }
+      } catch {
+        // Fall back to client-side resolution if backend is unreachable
+      }
+    }
 
     let targetUrl: URL;
     try {
@@ -878,42 +971,32 @@ export function App() {
       targetUrl = new URL(resolvedUrlString, baseUrl);
     }
 
-    requestConfig.params
-      .filter((p) => p.enabled && p.key.trim())
-      .forEach((p) => {
-        const resolvedKey = interpolateClientString(p.key.trim(), activeEnvironmentVariables).resolved;
-        const resolvedVal = interpolateClientString(p.value, activeEnvironmentVariables).resolved;
-        targetUrl.searchParams.set(resolvedKey, resolvedVal);
-      });
+    resolvedParamsList.forEach((p) => {
+      targetUrl.searchParams.set(p.key, p.value);
+    });
 
     const headersRecord: Record<string, string> = {};
-    requestConfig.headers
-      .filter((h) => h.enabled && h.key.trim())
-      .forEach((h) => {
-        const resolvedKey = interpolateClientString(h.key.trim(), activeEnvironmentVariables).resolved;
-        const resolvedVal = interpolateClientString(h.value, activeEnvironmentVariables).resolved;
-        headersRecord[resolvedKey] = resolvedVal;
-      });
-
-    const hasBody =
-      requestConfig.body.trim() &&
-      requestConfig.method !== "GET" &&
-      requestConfig.method !== "OPTIONS";
-
-    const resolvedBody = hasBody
-      ? interpolateClientString(requestConfig.body, activeEnvironmentVariables).resolved
-      : undefined;
+    resolvedHeadersList.forEach((h) => {
+      headersRecord[h.key] = h.value;
+    });
 
     if (hasBody && !headersRecord["Content-Type"]) {
       headersRecord["Content-Type"] = "application/json";
     }
 
     try {
-      const res = await fetch(targetUrl.toString(), {
-        method: requestConfig.method,
-        headers: headersRecord,
-        body: hasBody ? resolvedBody : undefined,
-      });
+      const isPlaygroundTarget = targetUrl.toString().startsWith(normalizedBase);
+      const res = await (isPlaygroundTarget
+        ? sessionFetch(normalizedBase, targetUrl.toString(), {
+            method: requestConfig.method,
+            headers: headersRecord,
+            body: hasBody ? resolvedBody : undefined,
+          })
+        : fetch(targetUrl.toString(), {
+            method: requestConfig.method,
+            headers: headersRecord,
+            body: hasBody ? resolvedBody : undefined,
+          }));
 
       const durationMs = Math.round(performance.now() - start);
 
@@ -1047,6 +1130,37 @@ export function App() {
     // Default Workbench: RequestBuilder + ResponseInspector
     return (
       <div style={{ display: "flex", flexDirection: "column", height: "100%" }}>
+        {sessionError && (
+          <div
+            role="alert"
+            style={{
+              padding: "8px 16px",
+              background: "rgba(244, 63, 94, 0.12)",
+              borderBottom: "1px solid rgba(244, 63, 94, 0.3)",
+              color: "#fda4af",
+              fontSize: 12,
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 12,
+            }}
+          >
+            <span>Session initialization failed: {sessionError}</span>
+            <button
+              type="button"
+              onClick={() => syncWithBackend(baseUrl)}
+              style={{
+                padding: "3px 10px",
+                borderRadius: 4,
+                border: "1px solid rgba(244, 63, 94, 0.4)",
+                color: "#fecdd3",
+                fontSize: 11,
+              }}
+            >
+              Retry
+            </button>
+          </div>
+        )}
         <RequestBuilder
           config={requestConfig}
           onChange={setRequestConfig}

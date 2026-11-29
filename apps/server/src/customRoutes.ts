@@ -1,6 +1,6 @@
 import fs from "node:fs";
-import path from "node:path";
 import { interpolateValue } from "@nareshbarua/wiremint/config";
+import { AtomicFileStore } from "./persistence.js";
 
 export type CustomRouteMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 
@@ -109,8 +109,10 @@ export function matchPath(pattern: string, actualPath: string): Record<string, s
 export class CustomRouteRegistry {
   private routes: Map<string, CustomRoute> = new Map();
   private storageFilePath: string | null = null;
+  private store: AtomicFileStore;
 
   constructor(storageFilePath?: string) {
+    this.store = new AtomicFileStore(storageFilePath);
     if (storageFilePath) {
       this.storageFilePath = storageFilePath;
       this.loadFromDisk();
@@ -140,21 +142,15 @@ export class CustomRouteRegistry {
   }
 
   private saveToDisk(): void {
-    if (!this.storageFilePath) return;
+    this.store.enqueueWrite(() => JSON.stringify(Array.from(this.routes.values()), null, 2));
+  }
 
-    try {
-      const dir = path.dirname(this.storageFilePath);
-      if (!fs.existsSync(dir)) {
-        fs.mkdirSync(dir, { recursive: true });
-      }
+  public flushWrites(): Promise<void> {
+    return this.store.flush();
+  }
 
-      const tempFile = `${this.storageFilePath}.tmp.${Date.now()}`;
-      const data = JSON.stringify(Array.from(this.routes.values()), null, 2);
-      fs.writeFileSync(tempFile, data, "utf8");
-      fs.renameSync(tempFile, this.storageFilePath);
-    } catch (err) {
-      console.error(`[CustomRouteRegistry] Failed to persist routes to ${this.storageFilePath}:`, err);
-    }
+  public closePersistence(): void {
+    this.store.markClosed();
   }
 
   public list(): CustomRoute[] {

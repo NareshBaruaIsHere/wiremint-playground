@@ -58,7 +58,40 @@ Wiremint Playground provides a visual control plane and HTTP workbench on top of
 
 4. Open `http://localhost:5173/` in your browser.
 
-No `.env` file is required for local development. Optional backend environment variables supported by `apps/server` include `PORT` (default `4000`), `HOST` (default `127.0.0.1`), `ALLOWED_ORIGINS` (comma-separated), and `ALLOWED_HOSTS` (comma-separated).
+No `.env` file is required for local development.
+
+## Environment & Production Configuration
+
+### Frontend (`apps/web`)
+- **`VITE_API_BASE_URL`**: Sets the backend API base URL baked into the Vite bundle at build time (trailing slashes are automatically stripped).
+  - **Local default**: `http://127.0.0.1:4000` (used automatically when `VITE_API_BASE_URL` is unset).
+  - **Production build example**:
+    ```bash
+    VITE_API_BASE_URL=https://api.example.com pnpm --filter @wiremint-playground/web build
+    ```
+  - Never place secrets in `VITE_*` variables, as Vite embeds them into client-side JavaScript.
+
+### Backend (`apps/server`)
+- **`PORT`**: Listening port (default: `4000`).
+- **`HOST`**: Bind address (default: `127.0.0.1`). Set `HOST=0.0.0.0` when running inside a container/PaaS.
+- **`ALLOWED_ORIGINS`**: Optional comma-separated list of additional allowed CORS origins (e.g. your deployed frontend URL).
+- **`ALLOWED_HOSTS`**: Optional comma-separated list of additional allowed `Host` header values for production domains.
+- **`REQUIRE_SESSION`**: Set `REQUIRE_SESSION=true` in hosted production to require signed session cookies on all `/_server/*` and `/api/*` endpoints.
+- **`SESSION_SECRET`**: **Required in production (`NODE_ENV=production`)** — minimum 32 characters used for HMAC-SHA256 session cookie signing. Startup fails if missing or weak in production (in local development, an ephemeral per-process secret is generated if omitted).
+- **`ENV_ENCRYPTION_KEY`**: **Required in production (`NODE_ENV=production`)** — minimum 32 characters (or 64 hex chars) used for AES-256-GCM authenticated encryption of `isSecret: true` environment variables at rest. In local development, a gitignored `.wiremint-key` file is auto-generated under `data/` if omitted.
+- **`SESSION_TTL_MS`**: Optional idle session expiration in milliseconds (default: `1800000` / 30 minutes).
+
+Generate strong secrets for production using Node.js:
+```bash
+node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+```
+Run twice—once for `SESSION_SECRET` and once for `ENV_ENCRYPTION_KEY`. Never commit `.env` or `.wiremint-key`, and never pass either secret in `VITE_*` variables.
+
+### Production Backend Start
+```bash
+pnpm --filter @wiremint-playground/server build
+pnpm --filter @wiremint-playground/server start
+```
 
 ## Available Scripts
 
@@ -70,6 +103,7 @@ Verified against `package.json`, `apps/server/package.json`, and `apps/web/packa
 | **Root** | `pnpm typecheck` | Run `tsc --noEmit` across all workspace packages |
 | **Root** | `pnpm build` | Build both backend (`tsup`) and frontend (`tsc && vite build`) |
 | **Backend** | `pnpm --filter @wiremint-playground/server dev` | Start backend with `tsx watch src/index.ts` |
+| **Backend** | `pnpm --filter @wiremint-playground/server start` | Run compiled backend (`node dist/index.js`) |
 | **Backend** | `pnpm --filter @wiremint-playground/server build` | Bundle ESM + `.d.ts` into `apps/server/dist/` |
 | **Backend** | `pnpm --filter @wiremint-playground/server typecheck` | Type-check backend source |
 | **Backend** | `pnpm --filter @wiremint-playground/server test` | Run backend Vitest suite |
@@ -120,7 +154,6 @@ Wiremint Playground is currently suitable for **local, single-user development**
 - **No Control-Plane Authentication**: `/_server/*` endpoints rely on Origin/Host/`Sec-Fetch-Site` checks rather than user or session authentication (planned in M07.3).
 - **Plaintext Secrets on Disk & Wire**: Variables marked `isSecret` are masked in the React UI, but stored in plaintext in `data/environments.json` and returned by backend APIs (planned in M07.4).
 - **No File-Write Locking**: Atomic `fs.renameSync` writes are not yet serialized with a write queue under heavy concurrency (planned in M07.5).
-- **Local Default URL**: The frontend currently defaults to `http://127.0.0.1:4000` and does not yet read a production `VITE_*` API base URL environment variable.
 
 ## Roadmap
 

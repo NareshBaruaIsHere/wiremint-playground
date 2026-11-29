@@ -13,6 +13,7 @@ import {
   Activity,
 } from "lucide-react";
 import type { InspectedRequestRecord, RequestConfig } from "../../types/playground.js";
+import { buildApiUrl } from "../../config.js";
 
 interface RequestDetailPanelProps {
   record: InspectedRequestRecord;
@@ -73,7 +74,7 @@ export const RequestDetailPanel: React.FC<RequestDetailPanelProps> = ({
 
     const config: RequestConfig = {
       method: record.method as any,
-      url: record.url.startsWith("http") ? record.url : `http://127.0.0.1:4000${record.url}`,
+      url: record.url.startsWith("http") ? record.url : buildApiUrl(record.url),
       headers: headersList,
       params: paramsList,
       body: record.request.body ? JSON.stringify(record.request.body, null, 2) : "",

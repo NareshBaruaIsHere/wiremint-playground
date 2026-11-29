@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 
 export const DEFAULT_ALLOWED_ORIGINS = [
@@ -143,4 +144,81 @@ export function sendErrorResponse(
   const errorCode = isNotFound ? "NotFound" : defaultCode;
   res.writeHead(statusCode, { "Content-Type": "application/json" });
   res.end(JSON.stringify({ error: errorCode, message: msg }));
+}
+
+/**
+ * Signs a session ID using HMAC-SHA256 so forged or tampered cookies are rejected.
+ */
+export function signSessionToken(sessionId: string, secret: string | Buffer): string {
+  const sig = crypto.createHmac("sha256", secret).update(sessionId).digest("base64url");
+  return `${sessionId}.${sig}`;
+}
+
+/**
+ * Verifies a signed session token (`<sessionId>.<sig>`) using constant-time comparison.
+ * Returns the verified sessionId, or null if malformed or forged.
+ */
+export function verifySessionToken(token: string | undefined, secret: string | Buffer): string | null {
+  if (!token || typeof token !== "string") return null;
+  const dotIdx = token.indexOf(".");
+  if (dotIdx <= 0 || dotIdx === token.length - 1) return null;
+
+  const sessionId = token.slice(0, dotIdx);
+  const providedSig = token.slice(dotIdx + 1);
+  if (!sessionId || !providedSig) return null;
+
+  const expectedSig = crypto.createHmac("sha256", secret).update(sessionId).digest("base64url");
+  const providedBuf = Buffer.from(providedSig, "utf8");
+  const expectedBuf = Buffer.from(expectedSig, "utf8");
+
+  if (providedBuf.length !== expectedBuf.length) {
+    return null;
+  }
+  if (!crypto.timingSafeEqual(providedBuf, expectedBuf)) {
+    return null;
+  }
+  return sessionId;
+}
+
+/**
+ * Lightweight in-memory fixed-window rate limiter keyed by client IP.
+ */
+export class RateLimiter {
+  private buckets: Map<string, { count: number; resetAt: number }> = new Map();
+  public readonly maxRequests: number;
+  public readonly windowMs: number;
+
+  constructor(maxRequests = 20, windowMs = 60_000) {
+    this.maxRequests = maxRequests;
+    this.windowMs = windowMs;
+  }
+
+  public check(key: string): { allowed: boolean; remaining: number; retryAfterSeconds: number } {
+    const now = Date.now();
+    const existing = this.buckets.get(key);
+
+    if (!existing || now >= existing.resetAt) {
+      this.buckets.set(key, { count: 1, resetAt: now + this.windowMs });
+      return {
+        allowed: true,
+        remaining: Math.max(0, this.maxRequests - 1),
+        retryAfterSeconds: Math.ceil(this.windowMs / 1000),
+      };
+    }
+
+    if (existing.count >= this.maxRequests) {
+      return {
+        allowed: false,
+        remaining: 0,
+        retryAfterSeconds: Math.max(1, Math.ceil((existing.resetAt - now) / 1000)),
+      };
+    }
+
+    existing.count += 1;
+    return {
+      allowed: true,
+      remaining: Math.max(0, this.maxRequests - existing.count),
+      retryAfterSeconds: Math.max(1, Math.ceil((existing.resetAt - now) / 1000)),
+    };
+  }
 }
