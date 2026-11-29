@@ -15,7 +15,7 @@ Wiremint Playground provides a visual control plane and HTTP workbench on top of
 - **Collections & Environment Manager (M06)**: Save, organize, search, duplicate, and load requests in collections (`data/collections.json`); manage environments (`Local`, `Development`, `Production`, plus custom environments in `data/environments.json`) with `{{variable}}` interpolation, missing-variable detection, secret masking in UI, and response-to-variable JSON path extraction.
 - **Security Foundation & Network Hardening (M07.1)**: Explicit origin allowlisting (no wildcard `*` CORS), `Host` header validation, `Sec-Fetch-Site: cross-site` rejection, 64 KB `Buffer` byte-limit enforcement (`413`), malformed JSON rejection (`400`), HTTP server timeouts, prototype pollution guards, path traversal rejection, reserved system path protection, and sensitive header redaction in custom route templates.
 
-## Screenshots
+<!--## Screenshots
 
 > Screenshots are not yet included in the repository. Add captures under `docs/images/` before publishing a visual showcase:
 >
@@ -23,7 +23,7 @@ Wiremint Playground provides a visual control plane and HTTP workbench on top of
 > - `[Screenshot placeholder: Scenario Studio & Request Inspector]`
 > - `[Screenshot placeholder: Dynamic Route Builder]`
 > - `[Screenshot placeholder: Collections & Environment Manager]`
-
+-->
 ## Technology Stack
 
 - **Monorepo**: `pnpm` workspaces (`apps/web`, `apps/server`)
