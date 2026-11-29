@@ -10,13 +10,7 @@ An interactive, dark-first API mocking and network simulation workbench powered 
 
 ---
 
-## 1. Project Overview
-
-Wiremint Playground provides a visual control plane and HTTP workbench on top of the `@nareshbarua/wiremint` mocking engine. It is built for frontend, full-stack, and QA engineers who want to prototype mock endpoints and test real-world edge cases—slow networks, flaky 500s, timeouts, abrupt connection drops, and empty states—without waiting on a live backend.
-
----
-
-## 2. Live Demo
+## 1. Live Demo
 
 Try the hosted workbench directly at **[https://wiremint-playground.onrender.com](https://wiremint-playground.onrender.com)**.
 
@@ -27,7 +21,19 @@ Try the hosted workbench directly at **[https://wiremint-playground.onrender.com
 
 ---
 
-## 3. Features
+## 2. Screenshots
+
+![Wiremint Playground Workbench](docs/images/wiremint-playground.png)
+
+---
+
+## 3. Project Overview
+
+Wiremint Playground provides a visual control plane and HTTP workbench on top of the `@nareshbarua/wiremint` mocking engine. It is built for frontend, full-stack, and QA engineers who want to prototype mock endpoints and test real-world edge cases—slow networks, flaky 500s, timeouts, abrupt connection drops, and empty states—without waiting on a live backend.
+
+---
+
+## 4. Features
 
 - **API Request Builder**: Dispatch requests with method selection, URL, query parameters, custom headers, and JSON payloads.
 - **Network Simulation**: Configure fixed latency, jitter, HTTP failure injection, request timeouts, and abrupt TCP connection drops that affect live HTTP responses.
@@ -38,12 +44,6 @@ Try the hosted workbench directly at **[https://wiremint-playground.onrender.com
 - **Environments & Variable Interpolation**: Manage environments (`Local`, `Development`, `Production`, plus custom environments) with `{{variable}}` interpolation, missing-variable alerts, JSON path response extraction, and AES-256-GCM encryption for `isSecret` variables.
 - **Response Inspection**: Formatted JSON response viewer with status badges, elapsed timing, response headers, and error notices.
 - **Session Isolation & Security**: Per-session `WiremintInstance` isolation, signed `HttpOnly` cookies, origin/host validation, CSRF protection, and multi-layer rate limiting.
-
----
-
-## 4. Screenshots
-
-![Wiremint Playground Workbench](docs/images/wiremint-playground.png)
 
 ---
 
