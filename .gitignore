@@ -1,0 +1,27 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+.vite/
+*.tsbuildinfo
+
+# Environment and secret files
+.env
+.env.*
+!.env.example
+
+# Local runtime persistence and temp files (auto-seeded at runtime)
+data/*.json
+data/*.tmp.*
+.wiremint/
+
+# Logs and test coverage
+*.log
+npm-debug.log*
+pnpm-debug.log*
+coverage/
+
+# OS / Editor artifacts
+.DS_Store
+Thumbs.db

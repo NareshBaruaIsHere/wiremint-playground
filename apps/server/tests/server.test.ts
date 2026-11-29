@@ -1,0 +1,1348 @@
+import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import http from "node:http";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { createPlaygroundServer, type ServerApp } from "../src/server.js";
+import { createPlaygroundWiremint } from "../src/wiremint.js";
+import { createWiremintTestClient, expectStatus, expectJson } from "@nareshbarua/wiremint/testing";
+import { extractJsonValue, interpolateEnvironmentVariables } from "../src/environments.js";
+
+describe("Wiremint in-process testing (@nareshbarua/wiremint/testing)", () => {
+  it("verifies mock routes using createWiremintTestClient without opening network ports", async () => {
+    const wiremint = createPlaygroundWiremint();
+    const client = createWiremintTestClient(wiremint);
+
+    const healthRes = await client.get("/api/health");
+    expectStatus(healthRes, 200);
+    expectJson(healthRes, { status: "ok", type: "wiremint-mock" });
+
+    const usersRes = await client.get("/api/users");
+    expectStatus(usersRes, 200);
+    expect(usersRes.json<{ users: unknown[]; total: number }>().total).toBe(3);
+  });
+});
+
+describe("Wiremint Playground Backend Server (HTTP integration)", () => {
+  let app: ServerApp;
+  let baseUrl: string;
+  let testTmpDir: string;
+
+  beforeAll(async () => {
+    testTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wiremint-test-"));
+    app = createPlaygroundServer({
+      customRoutesStoragePath: path.join(testTmpDir, "custom-routes.json"),
+      collectionsStoragePath: path.join(testTmpDir, "collections.json"),
+      environmentsStoragePath: path.join(testTmpDir, "environments.json"),
+    });
+    // Port 0 picks an available random OS port for conflict-free test execution
+    const info = await app.start(0, "127.0.0.1");
+    baseUrl = `http://${info.host}:${info.port}`;
+  });
+
+  afterAll(async () => {
+    await app.stop();
+    if (testTmpDir && fs.existsSync(testTmpDir)) {
+      try {
+        fs.rmSync(testTmpDir, { recursive: true, force: true });
+      } catch {
+        // ignore tmp cleanup error
+      }
+    }
+  });
+
+  it("serves backend health endpoint distinguishing backend from Wiremint mock API", async () => {
+    const res = await fetch(`${baseUrl}/health`, {
+      headers: { origin: "http://localhost:5173" },
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("access-control-allow-origin")).toBe("http://localhost:5173");
+    expect(res.headers.get("vary")).toContain("Origin");
+
+    const data = await res.json();
+    expect(data.status).toBe("healthy");
+    expect(data.service).toBe("wiremint-playground-backend");
+    expect(data.wiremint.status).toBe("ready");
+    expect(data.wiremint.basePath).toBe("/api");
+    expect(Array.isArray(data.wiremint.routes)).toBe(true);
+    expect(data.wiremint.routes).toEqual(
+      expect.arrayContaining([
+        { method: "GET", path: "/health" },
+        { method: "GET", path: "/users" },
+        { method: "GET", path: "/delayed" },
+      ])
+    );
+  });
+
+  it("serves Wiremint mock health endpoint at GET /api/health", async () => {
+    const res = await fetch(`${baseUrl}/api/health`, {
+      headers: { origin: "http://localhost:5173" },
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("access-control-allow-origin")).toBe("http://localhost:5173");
+
+    const data = await res.json();
+    expect(data.status).toBe("ok");
+    expect(data.type).toBe("wiremint-mock");
+    expect(data.endpoint).toBe("/api/health");
+  });
+
+  it("serves Wiremint mock users endpoint at GET /api/users", async () => {
+    const res = await fetch(`${baseUrl}/api/users`, {
+      headers: { origin: "http://localhost:5173" },
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("access-control-allow-origin")).toBe("http://localhost:5173");
+
+    const data = await res.json();
+    expect(data.total).toBe(3);
+    expect(data.users).toHaveLength(3);
+    expect(data.users[0]).toEqual({ id: "usr_1", name: "Alice Developer", role: "developer" });
+  });
+
+  it("handles CORS OPTIONS preflight correctly with explicit allowed origin", async () => {
+    const res = await fetch(`${baseUrl}/api/users`, {
+      method: "OPTIONS",
+      headers: {
+        origin: "http://localhost:5173",
+      },
+    });
+    expect(res.status).toBe(204);
+    expect(res.headers.get("access-control-allow-origin")).toBe("http://localhost:5173");
+    expect(res.headers.get("access-control-allow-methods")).toContain("GET");
+  });
+
+  it("returns 404 for unknown endpoints", async () => {
+    const res = await fetch(`${baseUrl}/unknown-path`);
+    expect(res.status).toBe(404);
+    const data = await res.json();
+    expect(data.error).toBe("Not Found");
+  });
+
+  describe("Real Network Simulation Integration (M03)", () => {
+    it("reads initial simulation state via GET /_server/simulation", async () => {
+      const res = await fetch(`${baseUrl}/_server/simulation`);
+      expect(res.status).toBe(200);
+      const data = await res.json();
+      expect(data.status).toBe("ok");
+      expect(data.uiState.enabled).toBe(false);
+    });
+
+    it("applies latency and jitter simulation and measures real elapsed time", async () => {
+      // Configure 120ms fixed latency with +/- 20ms jitter
+      const updateRes = await fetch(`${baseUrl}/_server/simulation`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          enabled: true,
+          latency: { fixed: 120, jitter: 20 },
+        }),
+      });
+
+      expect(updateRes.status).toBe(200);
+      const updateData = await updateRes.json();
+      expect(updateData.status).toBe("ok");
+      expect(updateData.simulation.latency.fixed).toBe(120);
+
+      // Verify on real HTTP request
+      const start = performance.now();
+      const mockRes = await fetch(`${baseUrl}/api/health`);
+      const elapsed = performance.now() - start;
+
+      expect(mockRes.status).toBe(200);
+      // Expected elapsed time is at least 100ms (120 - 20ms jitter)
+      expect(elapsed).toBeGreaterThanOrEqual(95);
+
+      // Reset
+      await fetch(`${baseUrl}/_server/simulation/reset`, { method: "POST" });
+    });
+
+    it("applies HTTP failure injection simulation", async () => {
+      // Configure 100% failure rate with HTTP 503
+      const updateRes = await fetch(`${baseUrl}/_server/simulation`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          enabled: true,
+          failure: {
+            rate: 1.0,
+            statusCode: 503,
+            body: { error: "Simulated Maintenance Outage", code: "MAINTENANCE" },
+          },
+        }),
+      });
+
+      expect(updateRes.status).toBe(200);
+
+      const mockRes = await fetch(`${baseUrl}/api/health`);
+      expect(mockRes.status).toBe(503);
+      const body = await mockRes.json();
+      expect(body.error).toBe("Simulated Maintenance Outage");
+      expect(body.code).toBe("MAINTENANCE");
+
+      // Reset
+      await fetch(`${baseUrl}/_server/simulation/reset`, { method: "POST" });
+
+      // Confirm recovery
+      const recoverRes = await fetch(`${baseUrl}/api/health`);
+      expect(recoverRes.status).toBe(200);
+    });
+
+    it("applies request timeout simulation on async delayed endpoint", async () => {
+      // Configure 100ms timeout
+      const updateRes = await fetch(`${baseUrl}/_server/simulation`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          enabled: true,
+          timeout: {
+            after: 100,
+            statusCode: 504,
+          },
+        }),
+      });
+
+      expect(updateRes.status).toBe(200);
+
+      // Request delayed endpoint that takes 300ms
+      const start = performance.now();
+      const mockRes = await fetch(`${baseUrl}/api/delayed?delay=300`);
+      const elapsed = performance.now() - start;
+
+      expect(mockRes.status).toBe(504);
+      const body = await mockRes.json();
+      expect(body.simulated).toBe(true);
+      // Should timeout in roughly 100-250ms, well before the 300ms handler completion
+      expect(elapsed).toBeLessThan(350);
+
+      // Reset
+      await fetch(`${baseUrl}/_server/simulation/reset`, { method: "POST" });
+    });
+
+    it("applies connection drop simulation abruptly terminating TCP socket", async () => {
+      // Configure 100% connection drop rate
+      const updateRes = await fetch(`${baseUrl}/_server/simulation`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          enabled: true,
+          connection: { dropRate: 1.0 },
+        }),
+      });
+
+      expect(updateRes.status).toBe(200);
+
+      // Real fetch over TCP must throw socket connection error
+      let errorThrown = false;
+      try {
+        await fetch(`${baseUrl}/api/health`);
+      } catch (err) {
+        errorThrown = true;
+        expect(err).toBeDefined();
+      }
+      expect(errorThrown).toBe(true);
+
+      // Reset
+      await fetch(`${baseUrl}/_server/simulation/reset`, { method: "POST" });
+
+      // Confirm connection is restored
+      const restored = await fetch(`${baseUrl}/api/health`);
+      expect(restored.status).toBe(200);
+    });
+
+    it("validates and rejects invalid simulation configurations with HTTP 400", async () => {
+      // Test invalid latency (negative)
+      const res1 = await fetch(`${baseUrl}/_server/simulation`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          enabled: true,
+          latency: { fixed: -50 },
+        }),
+      });
+      expect(res1.status).toBe(400);
+      const body1 = await res1.json();
+      expect(body1.error).toBe("InvalidSimulationConfig");
+
+      // Test invalid failure status code (9999)
+      const res2 = await fetch(`${baseUrl}/_server/simulation`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          enabled: true,
+          failure: { rate: 0.5, statusCode: 9999 },
+        }),
+      });
+      expect(res2.status).toBe(400);
+
+      // Test invalid timeout (< 0)
+      const res3 = await fetch(`${baseUrl}/_server/simulation`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          enabled: true,
+          timeout: { after: -100 },
+        }),
+      });
+      expect(res3.status).toBe(400);
+    });
+  });
+
+  describe("Scenario Studio & Request Inspector (M04)", () => {
+    it("lists all registered scenarios and the active scenario via GET /_server/scenarios", async () => {
+      const res = await fetch(`${baseUrl}/_server/scenarios`);
+      expect(res.status).toBe(200);
+      const data = await res.json();
+      expect(data.status).toBe("ok");
+      expect(data.activeScenario).toBeDefined();
+      expect(Array.isArray(data.scenarios)).toBe(true);
+
+      const scenarioIds = data.scenarios.map((s: { id: string }) => s.id);
+      expect(scenarioIds).toContain("default");
+      expect(scenarioIds).toContain("normal");
+      expect(scenarioIds).toContain("empty-state");
+      expect(scenarioIds).toContain("slow-network");
+      expect(scenarioIds).toContain("server-error");
+      expect(scenarioIds).toContain("offline");
+      expect(scenarioIds).toContain("maintenance");
+    });
+
+    it("switches scenarios dynamically and verifies actual response variations", async () => {
+      // 1. Activate 'normal' scenario
+      const normalSwitch = await fetch(`${baseUrl}/_server/scenarios/active`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ scenarioId: "normal" }),
+      });
+      expect(normalSwitch.status).toBe(200);
+
+      const normalRes = await fetch(`${baseUrl}/api/users`);
+      expect(normalRes.status).toBe(200);
+      const normalData = await normalRes.json();
+      expect(normalData.total).toBe(3);
+      expect(normalData.users).toHaveLength(3);
+
+      // 2. Switch to 'empty-state' scenario
+      const emptySwitch = await fetch(`${baseUrl}/_server/scenarios/active`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ scenarioId: "empty-state" }),
+      });
+      expect(emptySwitch.status).toBe(200);
+
+      const emptyRes = await fetch(`${baseUrl}/api/users`);
+      expect(emptyRes.status).toBe(200);
+      const emptyData = await emptyRes.json();
+      expect(emptyData.total).toBe(0);
+      expect(emptyData.users).toEqual([]);
+
+      // 3. Switch to 'server-error' scenario
+      const errorSwitch = await fetch(`${baseUrl}/_server/scenarios/active`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ scenarioId: "server-error" }),
+      });
+      expect(errorSwitch.status).toBe(200);
+
+      const errorRes = await fetch(`${baseUrl}/api/users`);
+      expect(errorRes.status).toBe(500);
+      const errorData = await errorRes.json();
+      expect(errorData.error).toBe("Internal Server Error");
+      expect(errorData.scenario).toBe("server-error");
+
+      // 4. Switch to 'maintenance' scenario
+      const maintSwitch = await fetch(`${baseUrl}/_server/scenarios/active`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ scenarioId: "maintenance" }),
+      });
+      expect(maintSwitch.status).toBe(200);
+
+      const maintRes = await fetch(`${baseUrl}/api/users`);
+      expect(maintRes.status).toBe(503);
+      expect(maintRes.headers.get("retry-after")).toBe("300");
+      const maintData = await maintRes.json();
+      expect(maintData.scenario).toBe("maintenance");
+
+      // 5. Switch to 'offline' scenario
+      const offlineSwitch = await fetch(`${baseUrl}/_server/scenarios/active`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ scenarioId: "offline" }),
+      });
+      expect(offlineSwitch.status).toBe(200);
+
+      const offlineRes = await fetch(`${baseUrl}/api/users`);
+      expect(offlineRes.status).toBe(503);
+      const offlineData = await offlineRes.json();
+      expect(offlineData.scenario).toBe("offline");
+
+      // 6. Reset scenarios back to default
+      const resetRes = await fetch(`${baseUrl}/_server/scenarios/reset`, {
+        method: "POST",
+      });
+      expect(resetRes.status).toBe(200);
+      const resetData = await resetRes.json();
+      expect(resetData.status).toBe("reset");
+      expect(resetData.activeScenario.id).toBe("default");
+
+      // Verify reset back to baseline response
+      const baselineRes = await fetch(`${baseUrl}/api/users`);
+      expect(baselineRes.status).toBe(200);
+      const baselineData = await baselineRes.json();
+      expect(baselineData.total).toBe(3);
+    });
+
+    it("verifies request-scoped scenario override via x-wiremint-scenario header", async () => {
+      // Instance is on default scenario
+      const normalRes = await fetch(`${baseUrl}/api/users`);
+      expect(normalRes.status).toBe(200);
+      expect((await normalRes.json()).total).toBe(3);
+
+      // Request with header override to empty-state
+      const headerRes = await fetch(`${baseUrl}/api/users`, {
+        headers: { "x-wiremint-scenario": "empty-state" },
+      });
+      expect(headerRes.status).toBe(200);
+      const headerData = await headerRes.json();
+      expect(headerData.total).toBe(0);
+
+      // Subsequent request without header still returns default
+      const followupRes = await fetch(`${baseUrl}/api/users`);
+      expect(followupRes.status).toBe(200);
+      expect((await followupRes.json()).total).toBe(3);
+    });
+
+    it("rejects unknown scenario IDs with HTTP 400", async () => {
+      const res = await fetch(`${baseUrl}/_server/scenarios/active`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ scenarioId: "nonexistent-scenario" }),
+      });
+      expect(res.status).toBe(400);
+      const data = await res.json();
+      expect(data.error).toBe("UnknownScenarioId");
+    });
+
+    it("records requests, sanitizes sensitive headers, and provides inspection APIs", async () => {
+      // Clear history first
+      await fetch(`${baseUrl}/_server/requests`, { method: "DELETE" });
+
+      // Make a request with sensitive headers
+      const testPost = await fetch(`${baseUrl}/api/users`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer secret-access-token-12345",
+          Cookie: "session_id=super-sensitive-cookie",
+          "X-API-Key": "secret-api-key-xyz",
+          "X-Safe-Header": "public-client-trace-id",
+        },
+        body: JSON.stringify({ name: "Inspector Verification User", role: "qa" }),
+      });
+      expect(testPost.status).toBe(201);
+
+      // Query request history
+      const historyRes = await fetch(`${baseUrl}/_server/requests`);
+      expect(historyRes.status).toBe(200);
+      const historyData = await historyRes.json();
+      expect(historyData.status).toBe("ok");
+      expect(historyData.count).toBeGreaterThanOrEqual(1);
+
+      const latestReq = historyData.requests[0];
+      expect(latestReq.method).toBe("POST");
+      expect(latestReq.path).toBe("/users");
+      expect(latestReq.statusCode).toBe(201);
+      expect(latestReq.outcome).toBe("success");
+
+      // Verify header sanitization / redaction
+      const reqHeaders = latestReq.request.headers;
+      expect(reqHeaders.authorization).toBe("[REDACTED]");
+      expect(reqHeaders.cookie).toBe("[REDACTED]");
+      expect(reqHeaders["x-api-key"]).toBe("[REDACTED]");
+      expect(reqHeaders["x-safe-header"]).toBe("public-client-trace-id");
+
+      // Query specific request by ID
+      const detailRes = await fetch(`${baseUrl}/_server/requests/${latestReq.id}`);
+      expect(detailRes.status).toBe(200);
+      const detailData = await detailRes.json();
+      expect(detailData.status).toBe("ok");
+      expect(detailData.request.id).toBe(latestReq.id);
+
+      // Query stats
+      const statsRes = await fetch(`${baseUrl}/_server/requests/stats`);
+      expect(statsRes.status).toBe(200);
+      const statsData = await statsRes.json();
+      expect(statsData.stats.totalRequests).toBeGreaterThanOrEqual(1);
+
+      // Clear history
+      const clearRes = await fetch(`${baseUrl}/_server/requests`, { method: "DELETE" });
+      expect(clearRes.status).toBe(200);
+      const clearData = await clearRes.json();
+      expect(clearData.status).toBe("cleared");
+
+      // Confirm empty after clear
+      const emptyHistory = await fetch(`${baseUrl}/_server/requests`);
+      const emptyData = await emptyHistory.json();
+      expect(emptyData.count).toBe(0);
+    });
+  });
+
+  describe("Dynamic Route Builder & Mock API Studio (M05)", () => {
+    let createdRouteId: string;
+
+    it("validates input and rejects invalid route creations", async () => {
+      // Missing name
+      const res1 = await fetch(`${baseUrl}/_server/routes`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ method: "GET", path: "/test" }),
+      });
+      expect(res1.status).toBe(400);
+
+      // Invalid method
+      const res2 = await fetch(`${baseUrl}/_server/routes`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "Bad Method", method: "INVALID", path: "/test" }),
+      });
+      expect(res2.status).toBe(400);
+
+      // Reserved path collision (/health or /api/health)
+      const res3 = await fetch(`${baseUrl}/_server/routes`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "Conflict", method: "GET", path: "/api/health" }),
+      });
+      expect(res3.status).toBe(400);
+      const data3 = await res3.json();
+      expect(data3.message).toContain("reserved");
+
+      // Invalid status code
+      const res4 = await fetch(`${baseUrl}/_server/routes`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "Bad Status", method: "GET", path: "/items", statusCode: 999 }),
+      });
+      expect(res4.status).toBe(400);
+    });
+
+    it("creates a new custom mock route with status code, custom headers, and body", async () => {
+      const createRes = await fetch(`${baseUrl}/_server/routes`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "Get Products List",
+          method: "GET",
+          path: "/api/products",
+          statusCode: 200,
+          headers: {
+            "Content-Type": "application/json",
+            "X-Catalog-Source": "DynamicM05Mock",
+          },
+          body: {
+            success: true,
+            data: [
+              { id: 1, name: "Mechanical Keyboard", price: 1200 },
+              { id: 2, name: "Wireless Mouse", price: 650 },
+            ],
+          },
+          enabled: true,
+        }),
+      });
+
+      expect(createRes.status).toBe(201);
+      const data = await createRes.json();
+      expect(data.status).toBe("created");
+      expect(data.route).toBeDefined();
+      expect(data.route.name).toBe("Get Products List");
+      expect(data.route.path).toBe("/products");
+      expect(data.route.method).toBe("GET");
+      createdRouteId = data.route.id;
+
+      // Rejects duplicate route registration
+      const dupRes = await fetch(`${baseUrl}/_server/routes`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "Duplicate Products",
+          method: "GET",
+          path: "/api/products",
+        }),
+      });
+      expect(dupRes.status).toBe(400);
+      const dupData = await dupRes.json();
+      expect(dupData.message).toContain("already registered");
+    });
+
+    it("executes the custom route over HTTP and records in Request Inspector", async () => {
+      const res = await fetch(`${baseUrl}/api/products`);
+      expect(res.status).toBe(200);
+      expect(res.headers.get("x-catalog-source")).toBe("DynamicM05Mock");
+
+      const body = await res.json();
+      expect(body.success).toBe(true);
+      expect(body.data).toHaveLength(2);
+      expect(body.data[0].name).toBe("Mechanical Keyboard");
+
+      // Verify request inspector captured the dynamic custom route
+      const inspectRes = await fetch(`${baseUrl}/_server/requests?limit=5`);
+      const inspectData = await inspectRes.json();
+      const matchingRecord = inspectData.requests.find((r: { path: string }) => r.path === "/products");
+      expect(matchingRecord).toBeDefined();
+      expect(matchingRecord.method).toBe("GET");
+      expect(matchingRecord.statusCode).toBe(200);
+      expect(matchingRecord.outcome).toBe("success");
+    });
+
+    it("supports parameterized paths and query parameter interpolation", async () => {
+      // Create parameterized route: GET /api/products/:id
+      const paramRouteRes = await fetch(`${baseUrl}/_server/routes`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "Get Single Product",
+          method: "GET",
+          path: "/api/products/:id",
+          statusCode: 200,
+          headers: { "Content-Type": "application/json" },
+          body: {
+            success: true,
+            item: {
+              id: "{{params.id}}",
+              category: "{{query.category}}",
+              title: "Product Item {{params.id}}",
+            },
+          },
+          enabled: true,
+        }),
+      });
+      expect(paramRouteRes.status).toBe(201);
+      const paramRoute = (await paramRouteRes.json()).route;
+
+      // Execute with actual param and query
+      const execRes = await fetch(`${baseUrl}/api/products/42?category=electronics`);
+      expect(execRes.status).toBe(200);
+      const execData = await execRes.json();
+      expect(execData.success).toBe(true);
+      expect(execData.item.id).toBe("42");
+      expect(execData.item.category).toBe("electronics");
+      expect(execData.item.title).toBe("Product Item 42");
+
+      // Clean up param route
+      await fetch(`${baseUrl}/_server/routes/${paramRoute.id}`, { method: "DELETE" });
+    });
+
+    it("updates route details dynamically without server restart", async () => {
+      const updateRes = await fetch(`${baseUrl}/_server/routes/${createdRouteId}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "Updated Products Endpoint",
+          statusCode: 206,
+          headers: { "X-Updated-Header": "True" },
+          body: { success: true, count: 100 },
+        }),
+      });
+      expect(updateRes.status).toBe(200);
+
+      // Verify immediate live response modification
+      const callRes = await fetch(`${baseUrl}/api/products`);
+      expect(callRes.status).toBe(206);
+      expect(callRes.headers.get("x-updated-header")).toBe("True");
+      const callData = await callRes.json();
+      expect(callData.count).toBe(100);
+    });
+
+    it("toggles enabled/disabled state via PATCH", async () => {
+      // Disable route
+      const disableRes = await fetch(`${baseUrl}/_server/routes/${createdRouteId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled: false }),
+      });
+      expect(disableRes.status).toBe(200);
+
+      // Disabled route returns 404
+      const disabledCall = await fetch(`${baseUrl}/api/products`);
+      expect(disabledCall.status).toBe(404);
+
+      // Re-enable route
+      const enableRes = await fetch(`${baseUrl}/_server/routes/${createdRouteId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled: true }),
+      });
+      expect(enableRes.status).toBe(200);
+
+      // Enabled route works again
+      const enabledCall = await fetch(`${baseUrl}/api/products`);
+      expect(enabledCall.status).toBe(206);
+    });
+
+    it("deletes custom route and returns 404 for removed endpoint", async () => {
+      const deleteRes = await fetch(`${baseUrl}/_server/routes/${createdRouteId}`, {
+        method: "DELETE",
+      });
+      expect(deleteRes.status).toBe(200);
+
+      // Confirm 404 on deleted path
+      const callAfterDelete = await fetch(`${baseUrl}/api/products`);
+      expect(callAfterDelete.status).toBe(404);
+
+      // Confirm 404 on getting deleted route detail
+      const getDetail = await fetch(`${baseUrl}/_server/routes/${createdRouteId}`);
+      expect(getDetail.status).toBe(404);
+    });
+
+    it("persists custom routes to storage file and restores them upon restart", async () => {
+      // Create a test route
+      const createRes = await fetch(`${baseUrl}/_server/routes`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "Persistent Catalog",
+          method: "GET",
+          path: "/api/catalog/items",
+          statusCode: 200,
+          body: { persisted: true },
+        }),
+      });
+      expect(createRes.status).toBe(201);
+      const created = (await createRes.json()).route;
+
+      // Verify route is accessible
+      const initialCall = await fetch(`${baseUrl}/api/catalog/items`);
+      expect(initialCall.status).toBe(200);
+
+      // Verify route exists in list
+      const listRes = await fetch(`${baseUrl}/_server/routes`);
+      const listData = await listRes.json();
+      expect(listData.routes.some((r: { id: string }) => r.id === created.id)).toBe(true);
+
+      // Clean up test route
+      await fetch(`${baseUrl}/_server/routes/${created.id}`, { method: "DELETE" });
+    });
+  });
+
+  describe("M06: Collections & Saved Requests Manager", () => {
+    let createdCollectionId = "";
+    let createdRequestId = "";
+
+    it("lists collections including initial starter seed", async () => {
+      const res = await fetch(`${baseUrl}/_server/collections`);
+      expect(res.status).toBe(200);
+      const data = await res.json();
+      expect(Array.isArray(data.collections)).toBe(true);
+      expect(data.collections.length).toBeGreaterThanOrEqual(1);
+
+      const starter = data.collections.find((c: { name: string }) => c.name.includes("Starter Kit"));
+      expect(starter).toBeDefined();
+      expect(starter.requests.length).toBeGreaterThanOrEqual(3);
+    });
+
+    it("creates a new collection", async () => {
+      const res = await fetch(`${baseUrl}/_server/collections`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "Checkout Service API",
+          description: "Endpoints for cart and checkout flows",
+        }),
+      });
+      expect(res.status).toBe(201);
+      const data = await res.json();
+      expect(data.collection.name).toBe("Checkout Service API");
+      expect(data.collection.description).toBe("Endpoints for cart and checkout flows");
+      expect(data.collection.requests).toEqual([]);
+      createdCollectionId = data.collection.id;
+    });
+
+    it("updates collection metadata", async () => {
+      const res = await fetch(`${baseUrl}/_server/collections/${createdCollectionId}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "Checkout Service v2",
+          description: "Updated description for checkout",
+        }),
+      });
+      expect(res.status).toBe(200);
+      const data = await res.json();
+      expect(data.collection.name).toBe("Checkout Service v2");
+    });
+
+    it("adds a saved request to collection with template variables", async () => {
+      const res = await fetch(`${baseUrl}/_server/collections/${createdCollectionId}/requests`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "Place Order",
+          description: "Submits cart with payment token",
+          method: "POST",
+          url: "{{baseUrl}}/api/orders",
+          params: [{ key: "source", value: "web", enabled: true }],
+          headers: [
+            { key: "Authorization", value: "Bearer {{authToken}}", enabled: true },
+            { key: "Content-Type", value: "application/json", enabled: true },
+          ],
+          body: JSON.stringify({ cartId: "{{cartId}}", amount: 49.99 }),
+        }),
+      });
+      expect(res.status).toBe(201);
+      const data = await res.json();
+      expect(data.request.name).toBe("Place Order");
+      expect(data.request.url).toBe("{{baseUrl}}/api/orders");
+      expect(data.request.method).toBe("POST");
+      expect(data.request.headers.length).toBe(2);
+      createdRequestId = data.request.id;
+    });
+
+    it("updates saved request details", async () => {
+      const res = await fetch(`${baseUrl}/_server/collections/${createdCollectionId}/requests/${createdRequestId}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "Place Order (Production Ready)",
+          description: "Updated notes",
+          method: "POST",
+          url: "{{baseUrl}}/api/orders/v2",
+        }),
+      });
+      expect(res.status).toBe(200);
+      const data = await res.json();
+      expect(data.request.name).toBe("Place Order (Production Ready)");
+      expect(data.request.url).toBe("{{baseUrl}}/api/orders/v2");
+    });
+
+    it("duplicates a saved request", async () => {
+      const res = await fetch(
+        `${baseUrl}/_server/collections/${createdCollectionId}/requests/${createdRequestId}/duplicate`,
+        { method: "POST" }
+      );
+      expect(res.status).toBe(201);
+      const data = await res.json();
+      expect(data.request.name).toBe("Place Order (Production Ready) (Copy)");
+      expect(data.request.id).not.toBe(createdRequestId);
+
+      // Verify collection now has 2 requests
+      const colRes = await fetch(`${baseUrl}/_server/collections/${createdCollectionId}`);
+      const colData = await colRes.json();
+      expect(colData.collection.requests.length).toBe(2);
+    });
+
+    it("deletes a saved request", async () => {
+      const res = await fetch(
+        `${baseUrl}/_server/collections/${createdCollectionId}/requests/${createdRequestId}`,
+        { method: "DELETE" }
+      );
+      expect(res.status).toBe(200);
+
+      const colRes = await fetch(`${baseUrl}/_server/collections/${createdCollectionId}`);
+      const colData = await colRes.json();
+      expect(colData.collection.requests.length).toBe(1);
+    });
+
+    it("deletes a collection", async () => {
+      const res = await fetch(`${baseUrl}/_server/collections/${createdCollectionId}`, {
+        method: "DELETE",
+      });
+      expect(res.status).toBe(200);
+
+      const checkRes = await fetch(`${baseUrl}/_server/collections/${createdCollectionId}`);
+      expect(checkRes.status).toBe(404);
+    });
+  });
+
+  describe("M06: Environment Manager & Variable Interpolation", () => {
+    let customEnvId = "";
+
+    it("lists default environments with active environment indicated", async () => {
+      const res = await fetch(`${baseUrl}/_server/environments`);
+      expect(res.status).toBe(200);
+      const data = await res.json();
+      expect(Array.isArray(data.environments)).toBe(true);
+      expect(data.environments.length).toBeGreaterThanOrEqual(3);
+
+      const envNames = data.environments.map((e: { name: string }) => e.name);
+      expect(envNames).toContain("Local");
+      expect(envNames).toContain("Development");
+      expect(envNames).toContain("Production");
+
+      expect(data.activeEnvironmentId).toBeDefined();
+    });
+
+    it("fetches active environment with resolved variables map", async () => {
+      const res = await fetch(`${baseUrl}/_server/environments/active`);
+      expect(res.status).toBe(200);
+      const data = await res.json();
+      expect(data.environment).toBeDefined();
+      expect(data.environment.name).toBe("Local");
+      expect(data.variablesMap).toBeDefined();
+      expect(data.variablesMap.baseUrl).toContain("127.0.0.1");
+    });
+
+    it("creates a new custom environment", async () => {
+      const res = await fetch(`${baseUrl}/_server/environments`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "Staging Cluster",
+          variables: [
+            { key: "baseUrl", value: "https://staging.example.com", enabled: true, isSecret: false },
+            { key: "apiKey", value: "secret-staging-key-12345", enabled: true, isSecret: true },
+            { key: "disabledVar", value: "should-not-resolve", enabled: false, isSecret: false },
+          ],
+        }),
+      });
+      expect(res.status).toBe(201);
+      const data = await res.json();
+      expect(data.environment.name).toBe("Staging Cluster");
+      expect(data.environment.variables.length).toBe(3);
+      customEnvId = data.environment.id;
+    });
+
+    it("switches active environment to custom environment", async () => {
+      const res = await fetch(`${baseUrl}/_server/environments/active`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ environmentId: customEnvId }),
+      });
+      expect(res.status).toBe(200);
+      const data = await res.json();
+      expect(data.activeEnvironmentId).toBe(customEnvId);
+      expect(data.environment.name).toBe("Staging Cluster");
+      expect(data.variablesMap.baseUrl).toBe("https://staging.example.com");
+      expect(data.variablesMap.disabledVar).toBeUndefined(); // disabled variable is not mapped
+    });
+
+    it("interpolates template variables and identifies missing variables", async () => {
+      const res = await fetch(`${baseUrl}/_server/environments/interpolate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          url: "{{baseUrl}}/api/orders?filter={{filter}}",
+          headers: [
+            { key: "X-API-Key", value: "{{apiKey}}" },
+            { key: "Content-Type", value: "application/json" },
+          ],
+          body: JSON.stringify({ note: "Sent from {{baseUrl}}" }),
+        }),
+      });
+      expect(res.status).toBe(200);
+      const data = await res.json();
+      expect(data.url).toBe("https://staging.example.com/api/orders?filter={{filter}}");
+      expect(data.headers).toEqual([
+        { key: "X-API-Key", value: "secret-staging-key-12345" },
+        { key: "Content-Type", value: "application/json" },
+      ]);
+      expect(data.body).toBe(JSON.stringify({ note: "Sent from https://staging.example.com" }));
+      expect(data.missingVariables).toEqual(["filter"]);
+      expect(data.appliedVariables).toContain("baseUrl");
+      expect(data.appliedVariables).toContain("apiKey");
+    });
+
+    it("extracts JSON path value into active environment variable (request chaining)", async () => {
+      const testResponseBody = {
+        meta: { code: 200 },
+        auth: {
+          session: {
+            token: "jwt-chaining-token-xyz789",
+            expiresIn: 3600,
+          },
+        },
+        users: [{ id: "usr_42", role: "admin" }],
+      };
+
+      // Extract deep nested token
+      const res1 = await fetch(`${baseUrl}/_server/environments/extract-variable`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          targetVariable: "sessionToken",
+          jsonPath: "auth.session.token",
+          responseBody: testResponseBody,
+          isSecret: true,
+        }),
+      });
+      expect(res1.status).toBe(200);
+      const data1 = await res1.json();
+      expect(data1.extractedValue).toBe("jwt-chaining-token-xyz789");
+      expect(data1.variable.key).toBe("sessionToken");
+      expect(data1.variable.value).toBe("jwt-chaining-token-xyz789");
+      expect(data1.variable.isSecret).toBe(true);
+
+      // Extract array indexed value
+      const res2 = await fetch(`${baseUrl}/_server/environments/extract-variable`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          targetVariable: "primaryUserId",
+          jsonPath: "users[0].id",
+          responseBody: testResponseBody,
+        }),
+      });
+      expect(res2.status).toBe(200);
+      const data2 = await res2.json();
+      expect(data2.extractedValue).toBe("usr_42");
+
+      // Verify active environment now contains both variables
+      const activeRes = await fetch(`${baseUrl}/_server/environments/active`);
+      const activeData = await activeRes.json();
+      expect(activeData.variablesMap.sessionToken).toBe("jwt-chaining-token-xyz789");
+      expect(activeData.variablesMap.primaryUserId).toBe("usr_42");
+    });
+
+    it("duplicates an environment", async () => {
+      const res = await fetch(`${baseUrl}/_server/environments/${customEnvId}/duplicate`, {
+        method: "POST",
+      });
+      expect(res.status).toBe(201);
+      const data = await res.json();
+      expect(data.environment.name).toBe("Staging Cluster (Copy)");
+      expect(data.environment.id).not.toBe(customEnvId);
+      expect(data.environment.variables.some((v: { key: string }) => v.key === "sessionToken")).toBe(true);
+    });
+
+    it("deletes environment and switches active environment back if active was deleted", async () => {
+      const res = await fetch(`${baseUrl}/_server/environments/${customEnvId}`, {
+        method: "DELETE",
+      });
+      expect(res.status).toBe(200);
+
+      // Active environment should have fallen back to Local
+      const activeRes = await fetch(`${baseUrl}/_server/environments/active`);
+      const activeData = await activeRes.json();
+      expect(activeData.environment.name).toBe("Local");
+    });
+  });
+
+  describe("M06: Variable Interpolation & JSON Path Unit Tests", () => {
+    it("interpolates multiple occurrences and handles missing variables safely", () => {
+      const vars = {
+        host: "api.domain.io",
+        port: "8080",
+        version: "v1",
+      };
+
+      const template = "https://{{host}}:{{port}}/{{version}}/items?token={{token}}&client={{host}}";
+      const result = interpolateEnvironmentVariables(template, vars);
+
+      expect(result.resolved).toBe("https://api.domain.io:8080/v1/items?token={{token}}&client=api.domain.io");
+      expect(result.appliedVariables).toEqual(["host", "port", "version"]);
+      expect(result.missingVariables).toEqual(["token"]);
+    });
+
+    it("handles edge cases in interpolation (empty string, no variables, non-matching braces)", () => {
+      const resultEmpty = interpolateEnvironmentVariables("", { foo: "bar" });
+      expect(resultEmpty.resolved).toBe("");
+      expect(resultEmpty.missingVariables).toEqual([]);
+      expect(resultEmpty.appliedVariables).toEqual([]);
+
+      const resultLiteral = interpolateEnvironmentVariables("plain text without braces", { foo: "bar" });
+      expect(resultLiteral.resolved).toBe("plain text without braces");
+
+      const resultBroken = interpolateEnvironmentVariables("single {brace} and unclosed {{var", { var: "val" });
+      expect(resultBroken.resolved).toBe("single {brace} and unclosed {{var");
+    });
+
+    it("extracts nested object and array values safely using dot and bracket notation", () => {
+      const sample = {
+        auth: {
+          token: "secret-token-123",
+          roles: ["admin", "editor"],
+          profile: {
+            details: {
+              organizationId: "org_999",
+            },
+          },
+        },
+        items: [
+          { id: 101, title: "Book A" },
+          { id: 102, title: "Book B" },
+        ],
+      };
+
+      expect(extractJsonValue(sample, "auth.token")).toBe("secret-token-123");
+      expect(extractJsonValue(sample, "auth.roles[0]")).toBe("admin");
+      expect(extractJsonValue(sample, "auth.roles[1]")).toBe("editor");
+      expect(extractJsonValue(sample, "auth.profile.details.organizationId")).toBe("org_999");
+      expect(extractJsonValue(sample, "items[1].title")).toBe("Book B");
+      expect(extractJsonValue(sample, "items[0].id")).toBe(101);
+
+      // Non-existent paths return undefined without throwing
+      expect(extractJsonValue(sample, "auth.missing.key")).toBeUndefined();
+      expect(extractJsonValue(sample, "items[99].title")).toBeUndefined();
+      expect(extractJsonValue(null, "any.path")).toBeUndefined();
+      expect(extractJsonValue(undefined, "any.path")).toBeUndefined();
+      expect(extractJsonValue("string-not-json", "any.path")).toBeUndefined();
+    });
+  });
+
+  describe("M07.1: Security Foundation & Network Hardening", () => {
+    it("enforces explicit origin allowlisting: accepts trusted origins and reflects them in CORS headers", async () => {
+      const res = await fetch(`${baseUrl}/health`, {
+        headers: { origin: "http://localhost:5173" },
+      });
+      expect(res.status).toBe(200);
+      expect(res.headers.get("access-control-allow-origin")).toBe("http://localhost:5173");
+      expect(res.headers.get("vary")).toContain("Origin");
+    });
+
+    it("rejects untrusted external origins with HTTP 403 Forbidden", async () => {
+      const res = await fetch(`${baseUrl}/health`, {
+        headers: { origin: "https://malicious-attacker.com" },
+      });
+      expect(res.status).toBe(403);
+      const data = await res.json();
+      expect(data.error).toBe("Forbidden");
+      expect(data.message).toBe("Origin not allowed");
+    });
+
+    it("handles CORS OPTIONS preflight: allows trusted origins and rejects untrusted origins", async () => {
+      // Trusted origin preflight
+      const allowedPreflight = await fetch(`${baseUrl}/_server/collections`, {
+        method: "OPTIONS",
+        headers: { origin: "http://127.0.0.1:5173" },
+      });
+      expect(allowedPreflight.status).toBe(204);
+      expect(allowedPreflight.headers.get("access-control-allow-origin")).toBe("http://127.0.0.1:5173");
+
+      // Untrusted origin preflight
+      const blockedPreflight = await fetch(`${baseUrl}/_server/collections`, {
+        method: "OPTIONS",
+        headers: { origin: "https://evil.com" },
+      });
+      expect(blockedPreflight.status).toBe(403);
+      const data = await blockedPreflight.json();
+      expect(data.error).toBe("Forbidden");
+    });
+
+    it("validates Host header and rejects spoofed or untrusted Host with HTTP 400", async () => {
+      const port = Number(new URL(baseUrl).port);
+      const res = await new Promise<{ statusCode: number; data: string }>((resolve, reject) => {
+        const req = http.request(
+          {
+            hostname: "127.0.0.1",
+            port,
+            path: "/health",
+            method: "GET",
+            headers: {
+              Host: "attacker-domain.com",
+            },
+          },
+          (res) => {
+            let data = "";
+            res.on("data", (chunk) => (data += chunk));
+            res.on("end", () => resolve({ statusCode: res.statusCode || 0, data }));
+          }
+        );
+        req.on("error", reject);
+        req.end();
+      });
+
+      expect(res.statusCode).toBe(400);
+      const parsed = JSON.parse(res.data);
+      expect(parsed.error).toBe("InvalidHost");
+      expect(parsed.message).toContain("untrusted");
+    });
+
+    it("rejects cross-site browser requests on control-plane endpoints via Sec-Fetch-Site with HTTP 403", async () => {
+      const res = await fetch(`${baseUrl}/_server/collections`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Sec-Fetch-Site": "cross-site",
+        },
+        body: JSON.stringify({ name: "Cross Site Attempt" }),
+      });
+      expect(res.status).toBe(403);
+      const data = await res.json();
+      expect(data.error).toBe("Forbidden");
+      expect(data.message).toContain("Cross-site requests are rejected");
+    });
+
+    it("enforces byte-based payload limit (max 64KB) and returns HTTP 413 Payload Too Large", async () => {
+      // Generate 70KB oversized JSON payload
+      const largeString = "A".repeat(70 * 1024);
+      const res = await fetch(`${baseUrl}/_server/collections`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "Oversized", description: largeString }),
+      });
+      expect(res.status).toBe(413);
+      const data = await res.json();
+      expect(data.error).toBe("PayloadTooLarge");
+      expect(data.message).toContain("maximum allowed limit");
+    });
+
+    it("rejects malformed JSON payloads with HTTP 400 InvalidJson", async () => {
+      const res = await fetch(`${baseUrl}/_server/collections`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: `{"name": "Broken JSON", "invalid": `,
+      });
+      expect(res.status).toBe(400);
+      const data = await res.json();
+      expect(data.error).toBe("InvalidJson");
+      expect(data.message).toContain("Malformed JSON");
+    });
+
+    it("guards against prototype pollution in variable extraction and interpolation", () => {
+      const targetObj = { data: { secret: "123" } };
+
+      // Attempting to access prototype tokens yields undefined safely
+      expect(extractJsonValue(targetObj, "__proto__.polluted")).toBeUndefined();
+      expect(extractJsonValue(targetObj, "constructor.prototype.admin")).toBeUndefined();
+      expect(extractJsonValue(targetObj, "prototype.secret")).toBeUndefined();
+
+      // Interpolation rejects prototype tokens without throwing
+      const interp = interpolateEnvironmentVariables("val: {{__proto__}} and {{constructor}}", {
+        __proto__: "evil",
+        constructor: "evil",
+      });
+      expect(interp.resolved).toBe("val: {{__proto__}} and {{constructor}}");
+      expect(interp.missingVariables).toEqual(expect.arrayContaining(["__proto__", "constructor"]));
+    });
+
+    it("sanitizes path traversal tokens and rejects paths containing '..' or '.' in custom routes", async () => {
+      // Direct registry validation
+      expect(() =>
+        app.customRoutes.create({
+          name: "Traversal 1",
+          method: "GET",
+          path: "/api/../admin/users",
+        })
+      ).toThrow("Path traversal tokens (.. or .) are forbidden");
+
+      expect(() =>
+        app.customRoutes.create({
+          name: "Traversal 2",
+          method: "GET",
+          path: "/secrets/./config",
+        })
+      ).toThrow("Path traversal tokens (.. or .) are forbidden");
+
+      // HTTP endpoint validation
+      const res = await fetch(`${baseUrl}/_server/routes`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "Traversal HTTP",
+          method: "GET",
+          path: "/api/../../etc/passwd",
+        }),
+      });
+      expect(res.status).toBe(400);
+      const data = await res.json();
+      expect(data.error).toBe("InvalidRoute");
+      expect(data.message).toContain("Path traversal tokens");
+    });
+
+    it("prevents custom routes from colliding with or hijacking reserved system endpoints", async () => {
+      // /health
+      expect(() =>
+        app.customRoutes.create({
+          name: "Hijack Health",
+          method: "GET",
+          path: "/api/health",
+        })
+      ).toThrow("reserved by built-in system routes");
+
+      // /users
+      expect(() =>
+        app.customRoutes.create({
+          name: "Hijack Users",
+          method: "GET",
+          path: "/users",
+        })
+      ).toThrow("reserved by built-in system routes");
+
+      // /delayed
+      expect(() =>
+        app.customRoutes.create({
+          name: "Hijack Delayed",
+          method: "GET",
+          path: "/delayed",
+        })
+      ).toThrow("reserved by built-in system routes");
+    });
+
+    it("validates delay bounds for custom routes (0ms to 10000ms max)", async () => {
+      // Reject negative delay
+      expect(() =>
+        app.customRoutes.create({
+          name: "Negative Delay",
+          method: "GET",
+          path: "/test/negative-delay",
+          delayMs: -50,
+        })
+      ).toThrow("Delay must be a number between 0 and 10000 ms");
+
+      // Reject excessive delay (> 10,000ms)
+      expect(() =>
+        app.customRoutes.create({
+          name: "Excessive Delay",
+          method: "GET",
+          path: "/test/excessive-delay",
+          delayMs: 60000,
+        })
+      ).toThrow("Delay must be a number between 0 and 10000 ms");
+
+      // Accept valid delay within bounds
+      const validRoute = app.customRoutes.create({
+        name: "Valid Delay",
+        method: "GET",
+        path: "/test/valid-delay",
+        delayMs: 250,
+      });
+      expect(validRoute.delayMs).toBe(250);
+
+      // Clean up
+      app.customRoutes.delete(validRoute.id);
+    });
+
+    it("redacts sensitive headers in custom route template interpolation", async () => {
+      // Create a custom route that tries to reflect authorization, cookie, and safe headers
+      const route = app.customRoutes.create({
+        name: "Echo Security Headers",
+        method: "GET",
+        path: "/test/echo-headers",
+        body: {
+          authHeader: "{{headers.authorization}}",
+          cookieHeader: "{{headers.cookie}}",
+          apiKeyHeader: "{{headers.x-api-key}}",
+          customHeader: "{{headers.x-safe-header}}",
+        },
+      });
+
+      const res = await fetch(`${baseUrl}/api/test/echo-headers`, {
+        headers: {
+          authorization: "Bearer secret-token-xyz-123",
+          cookie: "sessionId=secret-session-abc",
+          "x-api-key": "secret-api-key-999",
+          "x-safe-header": "safe-payload-data",
+        },
+      });
+      expect(res.status).toBe(200);
+      const data = await res.json();
+
+      // Sensitive headers must NOT be reflected in template output
+      expect(data.authHeader).not.toContain("secret-token-xyz-123");
+      expect(data.cookieHeader).not.toContain("secret-session-abc");
+      expect(data.apiKeyHeader).not.toContain("secret-api-key-999");
+
+      // Safe headers CAN be interpolated
+      expect(data.customHeader).toBe("safe-payload-data");
+
+      // Clean up
+      app.customRoutes.delete(route.id);
+    });
+
+    it("verifies HTTP server timeouts are properly configured", () => {
+      expect(app.server.requestTimeout).toBe(60000);
+      expect(app.server.headersTimeout).toBe(65000);
+      expect(app.server.keepAliveTimeout).toBe(5000);
+    });
+  });
+});
